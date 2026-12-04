@@ -1,0 +1,64 @@
+{
+ "compute_cls": {
+  "N_k_fine": 6000,
+  "ell_sampling": "seg_6_12_20_h30s3",
+  "precision": "forecast"
+ },
+ "files": {
+  "box_grids.json": {
+   "sha256": "cef0be443fe5c30684cd2c01d21df10e341ed9ff48101b738acc39306e93e29e"
+  },
+  "chi_box.npy": {
+   "sha256": "90c03d7d30e1eef27b4d63c9a42fb55fc85bc6aa9af36c175f00fa32c2179509"
+  },
+  "k_fine_box.npy": {
+   "sha256": "82ece4b2f773126dc263c71cf331bc5dacf12dfb731595fc4fa841dbde9181c8"
+  },
+  "preset.env": {
+   "sha256": "f5f793a2e5111c883e3a1455185cc6d0af4ff01be6208914e086c3ebef234e89"
+  },
+  "tols_panels149.npz": {
+   "sha256": "db6cc04da2301018b500fe1bf4d219d2427ef3539706984891f1c0d506b2330e"
+  }
+ },
+ "gpu_build": {
+  "fused_multiply_add": true,
+  "note": "gradsolve's build flag"
+ },
+ "knots": {
+  "n_knots_at_lmax_2500": 187,
+  "name": "seg_6_12_20_h30s3",
+  "spline": "cubic2 (C2)"
+ },
+ "name": "forecast",
+ "pk_kernel": {
+  "rhs": "kernel_spec.rhs_flat_pk (photons 12, massless nu 50, NVAR 79)"
+ },
+ "gpu_route_env": {
+  "CMB_TOL_FACTOR": "0.1",
+  "E2E_ATOL_WEIGHT": "4:1000,5:1000",
+  "E2E_CHI_FILE": "$PRESET_DIR/chi_box.npy",
+  "E2E_DEAD_SCALE": "4500",
+  "E2E_ELL_SAMPLING": "seg_6_12_20_h30s3",
+  "E2E_KFINE_FILE": "$PRESET_DIR/k_fine_box.npy",
+  "E2E_KNODES": "panels149",
+  "E2E_LENSED": "1",
+  "E2E_LENS_CHUNK": "4",
+  "E2E_LENS_HEADROOM": "1000",
+  "E2E_LOS_K_CHUNK": "250",
+  "E2E_LOS_PROJ": "f64",
+  "E2E_NU_LMAX": "25",
+  "E2E_PHOTON_LMAX": "15",
+  "E2E_PP_LIMBER": "1",
+  "E2E_REC": "segscan",
+  "E2E_TOLS_FILE": "$PRESET_DIR/tols_panels149.npz",
+  "PRESET_GPU_FMA": "1",
+  "PRESET_REC_NSEG": "880",
+  "PRESET_TOL_FACTOR": "0.1"
+ },
+ "recombination": {
+  "is_default": true,
+  "n_segments": 880
+ },
+ "tolerance_factor": 0.1
+}

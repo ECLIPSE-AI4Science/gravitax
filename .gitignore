@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Build and packaging
+build/
+dist/
+wheels/
+*.whl
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Caches and run output
+.cache/
+*.log
+
+# Documentation build
+docs/_build/
+
+# Editors and operating system
+.vscode/
+.idea/
+*.swp
+.DS_Store

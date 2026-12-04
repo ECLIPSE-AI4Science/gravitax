@@ -1,0 +1,21 @@
+{
+ "name": "massive_neutrino_preset",
+ "massive_neutrinos": {
+  "fluid": "dfa",
+  "trigger_ktau": 31.0,
+  "k_fluid": 0.05,
+  "n_q": 4,
+  "l_max_nu": 20
+ },
+ "exact_setting": {
+  "fluid": "off",
+  "trigger_ktau": 31.0,
+  "k_fluid": 0.15,
+  "n_q": 4,
+  "l_max_nu": 20
+ },
+ "lanes": {
+  "cl": {"l_max_photon": 15, "l_max_massless_nu": 25},
+  "pk": {"l_max_photon": 12, "l_max_massless_nu": 50}
+ }
+}

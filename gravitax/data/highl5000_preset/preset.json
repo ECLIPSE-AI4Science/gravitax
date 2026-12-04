@@ -1,0 +1,30 @@
+{
+ "name": "highl5000",
+ "base_preset": "forecast preset (source its settings file first)",
+ "files": {
+  "highl5000.env": {
+   "sha256": "5b59d60835bc33b225b0d8503f5b36ad4117e079d70c32633f400a6e0e323e00"
+  },
+  "highl5000_nl.env": {
+   "sha256": "8e7d6a939463c8fa76aa2ba2573863f7f4598befd6c22baf78d37aefd42c2c89"
+  },
+  "kf_p4_k07.npy": {
+   "sha256": "875e5b4a7381e831a9062d74cfee406a9508061e6e64f5a2f6f052dc6cdff94f"
+  },
+  "chi_E2.npy": {
+   "sha256": "c6787f161fe44f13cbb97874ce15074585dbd7274db098df22880ee0c9060f1f"
+  },
+  "make_kfine_l5000.py": {
+   "sha256": "fb5d25652a724aff55d1c7de1a4c11b3fab97265903fe71b5bf823e6fc1e8e7b"
+  },
+  "make_chi_reion.py": {
+   "sha256": "bbd94cb09d914ab1400065cbeb7fc4ce3830d8b05e55bed30d52cfb613013756"
+  }
+ },
+ "tolerance_factor": {
+  "value": 0.001
+ },
+ "weyl_tolerance": {
+  "value": 0.0033333333333333335
+ }
+}

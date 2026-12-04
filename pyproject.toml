@@ -1,0 +1,83 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gravitax"
+version = "1.0.0"
+description = "Differentiable Einstein-Boltzmann code in JAX: lensed CMB and lensing-potential spectra and linear and nonlinear matter power spectra with exact derivatives, batched on GPUs; modified gravity through mu and Sigma."
+readme = "README.md"
+license = "MIT"
+# the licence of GRAVITAX, shipped in the wheel and sdist
+license-files = ["LICENSE"]
+authors = [
+    { name = "Alessio Spurio Mancini", email = "alessio.spuriomancini@rhul.ac.uk" },
+]
+keywords = [
+    "cosmology", "CMB", "Boltzmann", "Einstein-Boltzmann", "JAX",
+    "automatic-differentiation", "differentiable-programming",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Astronomy",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+requires-python = ">=3.11"   # jax 0.10 and numpy 2.4 (the tested versions) need Python 3.11
+# Runtime dependencies = every third-party module the installed package (gravitax/, tests and scripts excluded) imports at
+# import time or on a public path. Floors are the tested versions.
+dependencies = [
+    "jax>=0.10",
+    "diffrax>=0.7.2",
+    "interpax>=0.3.12",
+    "equinox>=0.13.4",
+    "lineax>=0.1.0",
+    "numpy>=2.4",
+    "scipy>=1.17",
+]
+
+[project.urls]
+Homepage = "https://github.com/ECLIPSE-AI4Science/gravitax"
+Repository = "https://github.com/ECLIPSE-AI4Science/gravitax"
+Documentation = "https://eclipse-ai4science.github.io/gravitax/"
+
+[project.optional-dependencies]
+# GPU route (gravitax/gpu/): the CUDA kernels live in gradsolve (PyPI). The default setting runs the C_l kernel in float32,
+# which needs gradsolve >= 0.5.0.
+gpu = [
+    "jax[cuda12]>=0.10",
+    "gradsolve>=0.5.0",
+]
+# Optional memory check for the Bessel-table build (gravitax/los_integration.py: guarded import, skipped if absent).
+ram-check = ["psutil>=5.9"]
+test = ["pytest", "pytest-xdist", "matplotlib"]
+# the same list as docs/requirements.txt (the documentation workflow installs that file)
+docs = [
+    "sphinx>=7.0",
+    "furo",
+    "myst-parser>=2.0",
+]
+# Developer superset: everything needed to run tests, build the docs, run the
+# examples, and build/publish a distribution.
+dev = [
+    "pytest", "pytest-xdist",
+    "sphinx>=7.0", "furo", "myst-parser>=2.0",
+    "matplotlib", "jupyter", "build",
+]
+
+[tool.setuptools.packages.find]
+# `gravitax*` is the shipped solver.
+include = ["gravitax*"]
+
+[tool.setuptools.package-data]
+# Data files read by the package itself: the preset folders under gravitax/data/ (including the l <= 5000 option,
+# gravitax/gpu/highl.py).
+# gpu_settings/: the named settings of the GPU route with their grids and profiles (gravitax/gpu_api.py).
+"gravitax.data" = ["reference_preset/*", "highl5000_preset/*", "gpu_settings/settings/*", "gpu_settings/grids/*",
+                   "gpu_settings/profiles/*"]
+
+[tool.pytest.ini_options]
+# Default test run targets the solver suite.
+testpaths = ["tests"]

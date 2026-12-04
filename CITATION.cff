@@ -1,0 +1,294 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "GRAVITAX: a differentiable Einstein-Boltzmann code in JAX"
+abstract: >-
+  Differentiable Einstein-Boltzmann code in JAX: lensed CMB and
+  lensing-potential spectra and linear and nonlinear matter power spectra
+  with exact derivatives, batched on GPUs; modified gravity through mu and
+  Sigma.
+type: software
+authors:
+  - family-names: "Spurio Mancini"
+    given-names: "Alessio"
+    email: "alessio.spuriomancini@rhul.ac.uk"
+    affiliation: "Royal Holloway, University of London"
+version: "1.0.0"
+date-released: "2026-12-04"
+license: MIT
+repository-code: "https://github.com/ECLIPSE-AI4Science/gravitax"
+url: "https://eclipse-ai4science.github.io/gravitax/"
+keywords:
+  - cosmology
+  - cosmic microwave background
+  - Boltzmann solver
+  - Einstein-Boltzmann
+  - JAX
+  - automatic differentiation
+  - differentiable programming
+preferred-citation:
+  type: article
+  status: preprint
+  title: "GRAVITAX: testing gravity with a differentiable Boltzmann code"
+  authors:
+    - family-names: "Spurio Mancini"
+      given-names: "Alessio"
+  year: 2026
+  doi: "10.48550/arXiv.2612.06208"
+  url: "https://arxiv.org/abs/2612.06208"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.06208"
+      description: "arXiv identifier"
+references:
+  - type: article
+    status: preprint
+    title: "GRAVITAX: testing gravity with a differentiable Boltzmann code"
+    authors:
+      - family-names: "Spurio Mancini"
+        given-names: "Alessio"
+    year: 2026
+    doi: "10.48550/arXiv.2612.06208"
+    url: "https://arxiv.org/abs/2612.06208"
+  - type: article
+    status: preprint
+    title: "GRADSOLVE: fast exact gradients for ODE ensembles on GPUs"
+    authors:
+      - family-names: "Spurio Mancini"
+        given-names: "Alessio"
+    year: 2026
+    url: "https://arxiv.org/abs/2609.02876"
+    repository-code: "https://github.com/ECLIPSE-AI4Science/gradsolve"
+  - type: article
+    title: "Efficient Computation of Cosmic Microwave Background Anisotropies in Closed Friedmann-Robertson-Walker Models"
+    authors:
+      - family-names: "Lewis"
+        given-names: "Antony"
+      - family-names: "Challinor"
+        given-names: "Anthony"
+      - family-names: "Lasenby"
+        given-names: "Anthony"
+    journal: "Astrophysical Journal"
+    volume: 538
+    start: "473"
+    year: 2000
+    url: "https://arxiv.org/abs/astro-ph/9911177"
+  - type: article
+    title: "CAMB 2: cosmological power spectra for high-precision surveys"
+    authors:
+      - family-names: "Lewis"
+        given-names: "Antony"
+    journal: "Journal of Cosmology and Astroparticle Physics"
+    volume: 2026
+    issue: "10"
+    start: "013"
+    year: 2026
+    doi: "10.1088/1475-7516/2026/10/013"
+    url: "https://arxiv.org/abs/2607.14854"
+  - type: article
+    title: "The Cosmic Linear Anisotropy Solving System (CLASS) I: Overview"
+    authors:
+      - family-names: "Lesgourgues"
+        given-names: "Julien"
+    year: 2011
+    url: "https://arxiv.org/abs/1104.2932"
+  - type: article
+    title: "The Cosmic Linear Anisotropy Solving System (CLASS). Part II: Approximation schemes"
+    authors:
+      - family-names: "Blas"
+        given-names: "Diego"
+      - family-names: "Lesgourgues"
+        given-names: "Julien"
+      - family-names: "Tram"
+        given-names: "Thomas"
+    journal: "Journal of Cosmology and Astroparticle Physics"
+    volume: 2011
+    issue: "07"
+    start: "034"
+    year: 2011
+    doi: "10.1088/1475-7516/2011/07/034"
+    url: "https://arxiv.org/abs/1104.2933"
+  - type: article
+    title: "An accurate halo model for fitting non-linear cosmological power spectra and baryonic feedback models"
+    authors:
+      - family-names: "Mead"
+        given-names: "A. J."
+      - family-names: "Peacock"
+        given-names: "J. A."
+      - family-names: "Heymans"
+        given-names: "C."
+      - family-names: "Joudaki"
+        given-names: "S."
+      - family-names: "Heavens"
+        given-names: "A. F."
+    journal: "Monthly Notices of the Royal Astronomical Society"
+    volume: 454
+    start: "1958"
+    year: 2015
+    doi: "10.1093/mnras/stv2036"
+    url: "https://arxiv.org/abs/1505.07833"
+  - type: article
+    title: "Accurate halo-model matter power spectra with dark energy, massive neutrinos and modified gravitational forces"
+    authors:
+      - family-names: "Mead"
+        given-names: "A. J."
+      - family-names: "Heymans"
+        given-names: "C."
+      - family-names: "Lombriser"
+        given-names: "L."
+      - family-names: "Peacock"
+        given-names: "J. A."
+      - family-names: "Steele"
+        given-names: "O. I."
+      - family-names: "Winther"
+        given-names: "H. A."
+    journal: "Monthly Notices of the Royal Astronomical Society"
+    volume: 459
+    start: "1468"
+    year: 2016
+    url: "https://arxiv.org/abs/1602.02154"
+  - type: article
+    title: "HMcode-2020: improved modelling of non-linear cosmological power spectra with baryonic feedback"
+    authors:
+      - family-names: "Mead"
+        given-names: "A. J."
+      - family-names: "Brieden"
+        given-names: "S."
+      - family-names: "Tröster"
+        given-names: "T."
+      - family-names: "Heymans"
+        given-names: "C."
+    journal: "Monthly Notices of the Royal Astronomical Society"
+    volume: 502
+    start: "1401"
+    year: 2021
+    url: "https://arxiv.org/abs/2009.01858"
+  - type: article
+    title: "Stable clustering, the halo model and non-linear cosmological power spectra"
+    authors:
+      - family-names: "Smith"
+        given-names: "R. E."
+      - family-names: "Peacock"
+        given-names: "J. A."
+      - family-names: "Jenkins"
+        given-names: "A."
+      - family-names: "White"
+        given-names: "S. D. M."
+      - family-names: "Frenk"
+        given-names: "C. S."
+      - family-names: "Pearce"
+        given-names: "F. R."
+      - family-names: "Thomas"
+        given-names: "P. A."
+      - family-names: "Efstathiou"
+        given-names: "G."
+      - family-names: "Couchman"
+        given-names: "H. M. P."
+    journal: "Monthly Notices of the Royal Astronomical Society"
+    volume: 341
+    start: "1311"
+    year: 2003
+    doi: "10.1046/j.1365-8711.2003.06503.x"
+    url: "https://arxiv.org/abs/astro-ph/0207664"
+  - type: article
+    title: "Revising the Halofit Model for the Nonlinear Matter Power Spectrum"
+    authors:
+      - family-names: "Takahashi"
+        given-names: "Ryuichi"
+      - family-names: "Sato"
+        given-names: "Masanori"
+      - family-names: "Nishimichi"
+        given-names: "Takahiro"
+      - family-names: "Taruya"
+        given-names: "Atsushi"
+      - family-names: "Oguri"
+        given-names: "Masamune"
+    journal: "Astrophysical Journal"
+    volume: 761
+    start: "152"
+    year: 2012
+    doi: "10.1088/0004-637X/761/2/152"
+    url: "https://arxiv.org/abs/1208.2701"
+  - type: article
+    title: "Massive neutrinos and the non-linear matter power spectrum"
+    authors:
+      - family-names: "Bird"
+        given-names: "Simeon"
+      - family-names: "Viel"
+        given-names: "Matteo"
+      - family-names: "Haehnelt"
+        given-names: "Martin G."
+    journal: "Monthly Notices of the Royal Astronomical Society"
+    volume: 420
+    start: "2551"
+    year: 2012
+    doi: "10.1111/j.1365-2966.2011.20222.x"
+    url: "https://arxiv.org/abs/1109.4416"
+  - type: article
+    title: "Searching for modified growth patterns with tomographic surveys"
+    authors:
+      - family-names: "Zhao"
+        given-names: "Gong-Bo"
+      - family-names: "Pogosian"
+        given-names: "Levon"
+      - family-names: "Silvestri"
+        given-names: "Alessandra"
+      - family-names: "Zylberberg"
+        given-names: "Joel"
+    journal: "Physical Review D"
+    volume: 79
+    start: "083513"
+    year: 2009
+    doi: "10.1103/PhysRevD.79.083513"
+    url: "https://arxiv.org/abs/0809.3791"
+  - type: article
+    title: "Testing gravity with CAMB and CosmoMC"
+    authors:
+      - family-names: "Hojjati"
+        given-names: "Alireza"
+      - family-names: "Pogosian"
+        given-names: "Levon"
+      - family-names: "Zhao"
+        given-names: "Gong-Bo"
+    journal: "Journal of Cosmology and Astroparticle Physics"
+    volume: 2011
+    issue: "08"
+    start: "005"
+    year: 2011
+    url: "https://arxiv.org/abs/1106.4543"
+  - type: article
+    title: "MGCAMB with massive neutrinos and dynamical dark energy"
+    authors:
+      - family-names: "Zucca"
+        given-names: "A."
+      - family-names: "Pogosian"
+        given-names: "L."
+      - family-names: "Silvestri"
+        given-names: "A."
+      - family-names: "Zhao"
+        given-names: "G. B."
+    journal: "Journal of Cosmology and Astroparticle Physics"
+    volume: 2019
+    issue: "05"
+    start: "001"
+    year: 2019
+    url: "https://arxiv.org/abs/1901.05956"
+  - type: article
+    title: "New MGCAMB tests of gravity with CosmoMC and Cobaya"
+    authors:
+      - family-names: "Wang"
+        given-names: "Zhuangfei"
+      - family-names: "Mirpoorian"
+        given-names: "Seyed Hamidreza"
+      - family-names: "Pogosian"
+        given-names: "Levon"
+      - family-names: "Silvestri"
+        given-names: "Alessandra"
+      - family-names: "Zhao"
+        given-names: "Gong-Bo"
+    journal: "Journal of Cosmology and Astroparticle Physics"
+    volume: 2023
+    issue: "08"
+    start: "038"
+    year: 2023
+    doi: "10.1088/1475-7516/2023/08/038"
+    url: "https://arxiv.org/abs/2305.05667"
