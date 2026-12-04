@@ -1,7 +1,7 @@
 # GRAVITAX
 
 <p>
-  <a href="https://pypi.org/project/gravitax/"><img alt="PyPI" src="https://img.shields.io/pypi/v/gravitax?color=181717"></a>
+  <a href="https://pypi.org/project/gravitax/"><img alt="PyPI" src="https://img.shields.io/pypi/v/gravitax?color=181717&cacheSeconds=3600"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-181717"></a>
   <a href="https://eclipse-ai4science.github.io/gravitax/"><img alt="Documentation" src="https://img.shields.io/badge/docs-online-181717"></a>
 </p>
