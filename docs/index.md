@@ -9,9 +9,9 @@ cosmological parameters.
 
 The package has two routes. The JAX route (`set_params`, `get_results`,
 `compute_cls`, `compute_pk`) runs one cosmology at a time on a CPU or a GPU.
-The GPU route (`gpu_spectra`, `gpu_derivatives`) computes the lensed spectra of
-a whole batch of cosmologies on one GPU, with or without their exact
-derivatives, at named settings. Both serve gradient-based inference, emulator
+The GPU route (`gpu_spectra`, `gpu_derivatives`, `gpu_pk_derivatives`) computes the
+lensed spectra of a whole batch of cosmologies on one GPU, with or without their
+exact derivatives, and the linear matter power spectrum with its derivatives, at named settings. Both serve gradient-based inference, emulator
 training with exact Jacobians and Fisher forecasts.
 
 ## Pages
@@ -20,6 +20,7 @@ training with exact Jacobians and Fisher forecasts.
 |---|---|
 | [Installation](installation.md) | `pip install gravitax`, the GPU extra and what the GPU route needs |
 | [Quickstart](quickstart.md) | Three short examples: JAX route, batched spectra, spectra with derivatives |
+| [Tutorials](tutorials.md) | Two notebooks: CMB spectra with derivatives and a Fisher forecast; the matter power spectrum with derivatives and HALOFIT |
 | [Settings](settings.md) | The named settings of the GPU route, the parameter box they are built for, settings for derivatives |
 | [API reference](api.md) | The public functions and classes |
 | [Citation](citation.md) | How to cite GRAVITAX |

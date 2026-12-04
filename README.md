@@ -147,9 +147,13 @@ def sigma8_of(omch2):
 dsigma8_domch2 = jax.jacfwd(sigma8_of)(0.1200)
 ```
 
-## Documentation
+## Documentation and tutorial
 
 - [Documentation](https://eclipse-ai4science.github.io/gravitax/): installation, quickstart, settings, API reference.
+- [`examples/getting_started.ipynb`](examples/getting_started.ipynb): lensed CMB spectra on a CPU, then a batch of
+  spectra with their exact derivatives on a GPU and a Fisher forecast.
+- [`examples/matter_power_spectrum.ipynb`](examples/matter_power_spectrum.ipynb): the linear matter power spectrum with
+  its exact derivatives on a GPU, and the HALOFIT nonlinear spectrum.
 - [`examples/`](examples/): short scripts for the CMB spectra, P(k) with sigma_8, and exact gradients.
 
 ## Citation

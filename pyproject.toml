@@ -60,7 +60,7 @@ docs = [
     "myst-parser>=2.0",
 ]
 # Developer superset: everything needed to run tests, build the docs, run the
-# examples, and build/publish a distribution.
+# example notebooks, and build/publish a distribution.
 dev = [
     "pytest", "pytest-xdist",
     "sphinx>=7.0", "furo", "myst-parser>=2.0",

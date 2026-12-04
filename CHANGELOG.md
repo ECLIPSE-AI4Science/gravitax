@@ -11,4 +11,4 @@ GRAVITAX is a differentiable Einstein-Boltzmann code written in JAX, with a high
 - **Derivatives.** Exact derivatives of the observables with respect to the cosmological parameters.
 - **GPU route.** `gpu_spectra` / `GPUSpectra` (batched lensed CMB spectra) and `gpu_derivatives` / `GPUDerivatives` (the same spectra with their derivatives along omega_b h^2, omega_c h^2, h, ln 10^10 A_s and n_s) and `gpu_pk_derivatives` / `GPUPkDerivatives` (the linear matter power spectrum at z = 0 with its derivatives along the same directions), at named settings (`default`, `balanced`, `analysis`, `accurate`) that ship as package data.
 - **Messages.** Quiet by default; `set_verbose(True)` or `GRAVITAX_VERBOSE=1` shows progress messages and the GPU kernel build output.
-- **Documentation and examples.** Documentation and scripts under `examples/`.
+- **Documentation and examples.** Documentation, a tutorial notebook and scripts under `examples/`.

@@ -15,6 +15,15 @@ python examples/03_differentiable_gradient.py
 | `02_matter_power_and_sigma8.py` | `compute_pk` + `sigma8` (matter power spectrum, σ₈) |
 | `03_differentiable_gradient.py` | exact ∂C_ℓ/∂θ by automatic differentiation, checked against finite differences |
 
+## Notebooks
+
+| notebook | shows |
+|---|---|
+| `getting_started.ipynb` | Lensed CMB spectra on a CPU; a batch of spectra with their exact derivatives on a GPU (`gpu_derivatives`); a Fisher forecast |
+| `matter_power_spectrum.ipynb` | The linear matter power spectrum with its exact derivatives on a GPU (`gpu_pk_derivatives`); the HALOFIT nonlinear spectrum |
+
+The GPU sections need an NVIDIA GPU and `pip install "gravitax[gpu]"`. Each notebook runs in its own Python process.
+
 ## Numerical settings
 
 The CPU functions take their numerical settings as keyword arguments; `gravitax.presets` bundles them into presets

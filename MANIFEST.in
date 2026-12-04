@@ -1,6 +1,6 @@
 # The sdist carries the package, its tests, the documentation and the examples.
 recursive-include tests *.py *.npz *.npy *.json *.txt *.csv *.dat
 recursive-include docs *.md *.py *.txt
-include examples/*.py examples/README.md
+include examples/*.py examples/*.ipynb examples/README.md
 include CITATION.cff CONTRIBUTING.md CHANGELOG.md README.md LICENSE
 global-exclude *.pyc __pycache__
