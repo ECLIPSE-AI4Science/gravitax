@@ -9,7 +9,14 @@ from gravitax import gpu_api_pk as M
 def test_exported():
     import gravitax
     assert gravitax.gpu_pk_derivatives is M.gpu_pk_derivatives and gravitax.GPUPkDerivatives is M.GPUPkDerivatives
-    assert "default_pk_derivatives" in A.available_settings()
+    assert M.SETTINGS == ("default_pk_derivatives",) and "default_pk_derivatives" in A._setting_files()
+    assert "default_pk_derivatives" not in A.available_settings()          # gpu_spectra does not run it
+
+
+@pytest.mark.parametrize("name", [s for s in A._setting_files() if s != "default_pk_derivatives"])
+def test_other_settings_refused(name):
+    with pytest.raises(ValueError, match="not available in this release"):
+        M.GPUPkDerivatives(name)
 
 
 def test_route_options_of_the_setting():

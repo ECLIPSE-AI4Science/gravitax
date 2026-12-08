@@ -2,10 +2,11 @@
 
 The settings are those of the GRAVITAX paper (see [Citation](citation.md)).
 
-`gpu_spectra` and `gpu_derivatives` take a `setting` argument. A setting is a
-named choice of ODE tolerance, wavenumber and distance grids, and output range.
-The settings ship with the package. The function `available_settings` in
-`gravitax.gpu_api` returns the names that `setting=` accepts.
+`gpu_spectra`, `gpu_derivatives` and `gpu_pk_derivatives` take a `setting` argument. A
+setting is a named choice of ODE tolerance, wavenumber and distance grids, and output range.
+Each function accepts only the settings listed for it below; any other name raises an error.
+The function `available_settings` in `gravitax.gpu_api` returns the names that
+`gpu_spectra` accepts.
 
 ```python
 from gravitax.gpu_api import available_settings
@@ -22,7 +23,7 @@ A setting is chosen once per Python process.
 | `default` | The default of `gpu_spectra`. The fastest setting, for the parameter box below. |
 | `balanced` | The same box with ODE tolerance factor 1. |
 | `analysis` | Grids over the wide parameter ranges listed below, for ranges wider than the box. |
-| `accurate` (`accurate_cmb`) | The most accurate setting: CMB spectra to ℓ = 5000, over the wide ranges listed below. |
+| `accurate_cmb` | The most accurate setting: CMB spectra to ℓ = 5000, over the wide ranges listed below. |
 
 ## Settings for derivatives
 
@@ -40,14 +41,6 @@ The derivatives are taken with respect to ω_b, ω_c, h, ln(10¹⁰ A_s) and n_s
 `gpu_pk_derivatives` uses `default_pk_derivatives`: the linear matter power spectrum at z = 0 and its
 derivatives along the same five directions, for massless neutrinos.
 
-## Further named settings
-
-The package also ships settings for massive neutrinos (`default_massive`,
-`default_massive_derivatives`, `balanced_massive`, `accurate_massive_cmb`,
-`accurate_massive_pk`), for the linear matter power spectrum (`default_pk_small`,
-`default_pk_large`, `default_pk_derivatives`, `accurate_pk_grad`) and further
-variants of the settings above. `available_settings()` lists every name.
-
 ## Range of validity
 
 **`default` and `balanced`** are built for the region allowed by current data:
@@ -63,11 +56,10 @@ arXiv:1807.06209).
 | A_s | [2.04, 2.16] × 10⁻⁹ |
 | τ_reio | [0.0398, 0.0690] |
 
-The box has flat geometry, N_eff = 3.044 massless neutrinos (one massive state
-of 0.06 eV for the massive-neutrino settings), T_CMB = 2.7255 K and Y_He = 0.245.
+The box has flat geometry, N_eff = 3.044 massless neutrinos, T_CMB = 2.7255 K and Y_He = 0.245.
 For wider ranges, use `setting="analysis"`.
 
-**`analysis` and `accurate`** are for wider ranges. Their grids cover the ranges:
+**`analysis` and `accurate_cmb`** are for wider ranges. Their grids cover the ranges:
 ω_b ∈ [0.01875, 0.02625], ω_c ∈ [0.05, 0.255],
 h ∈ [0.64, 0.82], n_s ∈ [0.84, 1.1], ln(10¹⁰ A_s) ∈ [1.61, 3.91] and
 τ_reio ~ N(0.0544, 0.0073).

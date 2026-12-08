@@ -46,7 +46,8 @@ dictionary with the keys `'unlensed_scalar'`, `'lensed_scalar'`, `'total'`
 shape `(lmax+1, 4)` with columns `[TT, EE, BB, TE]`. In `'unlensed_scalar'` the
 BB column is zero. `'lens_potential'` holds the lensing potential spectrum in its
 first column. The lensed arrays equal the unlensed ones unless
-`lens_potential_accuracy` is above zero.
+`lens_potential_accuracy` is above zero. With lensing on, the unlensed spectra are computed to
+`lmax + 1000` and every returned spectrum stops at `lmax`.
 
 :param pars: the object returned by `set_params`.
 :returns: a `BoltzmannResults` object.
@@ -83,6 +84,9 @@ lensing with Wigner d-functions.
 :param dl_bb: unlensed D_ℓ^BB.
 :param tables: precomputed lensing tables.
 :returns: a dictionary with `'Dl_TT_lensed'`, `'Dl_EE_lensed'`, `'Dl_BB_lensed'` and `'Dl_TE_lensed'`.
+
+The lensed spectra near the largest multipole need unlensed power above it: for lensed spectra up to
+ℓ_max, pass unlensed spectra up to ℓ_max + 1000 and keep the output up to ℓ_max. `get_results` does this.
 ```
 
 ```{py:function} gravitax.compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None, solver=None, nonlinear=False, **options)
@@ -122,7 +126,7 @@ batch size already seen reuse them.
 Use `setting='analysis'` for a wide prior range.
 
 :param params: the cosmologies, as described above.
-:param setting: name of the setting.
+:param setting: `'default'`, `'balanced'`, `'analysis'` or `'accurate_cmb'`.
 :param unlensed: if `True`, also return the unlensed spectra.
 :returns: a dictionary with `'ell'` (from 2 to the largest multipole of the setting, 2500 for `'default'`), `'tt'`, `'ee'`, `'te'`, `'bb'` and `'pp'` of shape `(B, n_ell)`, and `'setting'`. With `unlensed=True` it adds `'tt_unlensed'`, `'ee_unlensed'` and `'te_unlensed'`.
 ```

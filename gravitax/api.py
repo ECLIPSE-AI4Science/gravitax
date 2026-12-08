@@ -22,6 +22,10 @@ from gravitax.assembly import compute_cls
 from gravitax.lensing import compute_lensed_cls
 from gravitax.constants import c_km_s
 
+# Multipoles above lmax of the unlensed spectra that get_results computes when it lenses (the lensed spectra up to lmax
+# then agree with a larger margin to better than 0.1 of the cosmic-variance error per multipole).
+LENS_MARGIN = 1000
+
 
 def _scale_factor(z):
     """Scale factor a = 1 / (1 + z) for a redshift (float or array)."""
@@ -402,7 +406,12 @@ def get_results(pars):
     input_tau_reion = getattr(pars, 'input_tau_reion', True)
     thermo = compute_thermodynamics(bg, params_dict,
                                     input_tau_reion=input_tau_reion)
-    cls_result = compute_cls(bg, thermo, params_dict,
+    # Lensing moves power between multipoles, so the lensed spectra up to lmax need the unlensed spectra above lmax:
+    # with lensing on, the unlensed spectra are computed to lmax + LENS_MARGIN and every returned spectrum is cut at lmax.
+    lensing = pars.lens_potential_accuracy > 0
+    lmax = int(params_dict['ell_max'])
+    params_cls = {**params_dict, 'ell_max': lmax + LENS_MARGIN} if lensing else params_dict
+    cls_result = compute_cls(bg, thermo, params_cls,
                              N_k_ode=pars.N_k_ode,
                              N_k_fine=pars.N_k_fine,
                              N_tau=pars.N_tau,
@@ -423,8 +432,23 @@ def get_results(pars):
             dl_bb=cls_result.get('Dl_BB', 0.0),
         )
         cls_result['lensed'] = lensed
+    if lensing:
+        cls_result = _cut_at_lmax(cls_result, lmax)
 
     return BoltzmannResults(bg, thermo, cls_result, params_dict, pars)
+
+
+def _cut_at_lmax(cls_result, lmax):
+    """The spectra of cls_result (and of its 'lensed' dict) on the multipoles ells <= lmax."""
+    ells = np.asarray(cls_result['ells'])
+    n, keep = ells.size, int(np.sum(ells <= lmax))
+
+    def cut(v):
+        return v[:keep] if (np.ndim(v) >= 1 and np.shape(v)[0] == n) else v
+    out = {k: cut(v) for k, v in cls_result.items() if k != 'lensed'}
+    if 'lensed' in cls_result:
+        out['lensed'] = {k: cut(v) for k, v in cls_result['lensed'].items()}
+    return out
 
 
 def set_params(H0=67.36, ombh2=0.02237, omch2=0.1200,

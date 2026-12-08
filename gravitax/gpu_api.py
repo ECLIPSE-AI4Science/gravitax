@@ -13,8 +13,8 @@ grids and profiles under gravitax/data/gpu_settings are the released settings, g
 
 Settings (README, "Range of validity"): "default" (the fastest; the +-2 sigma box
 around the Planck 2018 means), "balanced" (tolerance factor 1, same box, float64 kernel), "analysis" (the base preset alone,
-the whole prior range). Any other file name of gravitax/data/gpu_settings/settings works too (every released setting
-by its name). Massless neutrinos, N_eff 3.044, T_CMB 2.7255 K, Y_He 0.245, k_pivot 0.05 /Mpc.
+the whole prior range), "accurate_cmb" (CMB spectra to l = 5000, the whole prior range). Any other name raises
+(available_settings() lists these four). Massless neutrinos, N_eff 3.044, T_CMB 2.7255 K, Y_He 0.245, k_pivot 0.05 /Mpc.
 
 One setting is applied per process, fixed at the first call. Call it before any other JAX work on the GPU so that the
 setting's XLA options take effect. The first call of a process builds the shared tables (Bessel tables, lensing
@@ -46,7 +46,8 @@ PLANCK18_MEAN_SIGMA = {"omega_b_h2": (0.02237, 0.00015), "omega_c_h2": (0.1200, 
                        "n_s": (0.9649, 0.0042), "A_s": (2.1e-9, 0.03e-9), "tau_reion": (0.0544, 0.0073)}
 CENTRE = {k: v[0] for k, v in PLANCK18_MEAN_SIGMA.items()}
 BOX_SETTINGS = ("default", "balanced")              # supported in the +-2 sigma box around the Planck 2018 means
-_CLEARED = ("E2E_", "GX_", "MNU_", "PKO_", "PK_", "CMB_", "PRESET_", "HIGHL_")
+SPECTRA_SETTINGS = ("default", "balanced", "analysis", "accurate_cmb")   # the settings gpu_spectra runs
+_CLEARED = ("E2E_", "GX_", "MNU_", "PKO_", "PK_", "CMB_", "PRESET_", "HIGHL_", "PRE_")
 _KEPT = ("E2E_ENGINE_DIR",)
 _ACTIVE = {"setting": None, "E": None}
 _ENV0 = {}                       # os.environ before the first apply_setting
@@ -61,7 +62,13 @@ def preset_dir() -> Path:
 
 
 def available_settings():
-    """Names accepted by setting=: 'analysis' and every settings file of gravitax/data/gpu_settings/settings."""
+    """Names accepted by gpu_spectra's setting=. gpu_derivatives and gpu_pk_derivatives list theirs in
+    gravitax.gpu_api_grad.SETTINGS and gravitax.gpu_api_pk.SETTINGS."""
+    return SPECTRA_SETTINGS
+
+
+def _setting_files():
+    """'analysis' and every settings file of gravitax/data/gpu_settings/settings."""
     return ("analysis",) + tuple(sorted(p.stem for p in SETTINGS_DIR.glob("*.env")))
 
 
@@ -69,10 +76,10 @@ def setting_environment(name: str) -> dict:
     """The environment variables of a named setting: the base preset file, then settings/<name>.env ('analysis': the base preset alone),
     sourced by bash in a clean environment. Returns {name: value}."""
     if not re.fullmatch(r"[A-Za-z0-9_]+", name or ""):
-        raise ValueError(f"setting {name!r}: expected one of {available_settings()}")
+        raise ValueError(f"setting {name!r}: expected one of {_setting_files()}")
     f = None if name == "analysis" else SETTINGS_DIR / f"{name}.env"
     if f is not None and not f.is_file():
-        raise ValueError(f"setting {name!r}: no file {f}; expected one of {available_settings()}")
+        raise ValueError(f"setting {name!r}: no file {f}; expected one of {_setting_files()}")
     bash = shutil.which("bash")
     if bash is None:
         raise RuntimeError("gravitax.gpu_api needs bash to read the settings files")
@@ -140,7 +147,7 @@ def _reread_import_time(env=None) -> None:
 
 
 def apply_setting(name: str) -> None:
-    """Put the setting's variables into os.environ (after removing every E2E_/GX_/MNU_/PK.../preset variable already
+    """Put the setting's variables into os.environ (after removing every E2E_/GX_/MNU_/PK.../PRE_/preset variable already
     there); once per process. A second, different setting raises."""
     if _ACTIVE["setting"] == name:
         return
@@ -305,6 +312,8 @@ class GPUSpectra:
     means."""
 
     def __init__(self, setting: str = "default", donor: dict | None = None):
+        if setting not in SPECTRA_SETTINGS:
+            raise ValueError("This configuration is not available in this release.")
         self.requested_setting = setting
         setting = resolve_setting(setting) if _ACTIVE["setting"] is None else setting
         self.setting = setting

@@ -108,7 +108,16 @@ def test_route_environment_tolerance_factor():
     assert env["GX_TOL_FACTOR"] == env["GX_GRAD_TOL_FACTOR"] == "0.1"
     assert G.route_environment("default_derivatives", "gpu", base={})["GX_GRAD_TOL_FACTOR"] == "1"
     assert G.F64_SETTING in G.SETTINGS
-    assert not [s for s in API.available_settings() if "balanced" in s and "deriv" in s]
+    assert not [s for s in API._setting_files() if "balanced" in s and "deriv" in s]
+
+
+@pytest.mark.parametrize("name", [s for s in API._setting_files() if s not in ("default_derivatives", "default_derivatives_b1",
+                                                                               "default_derivatives_b512")])
+def test_other_settings_refused_before_anything_is_applied(name):
+    """gpu_derivatives serves its three settings only; any other name raises before an environment is applied."""
+    with pytest.raises(ValueError, match="not available in this release"):
+        G.GPUDerivatives(name)
+    assert G._STATE["key"] is None and API._ACTIVE["setting"] is None
 
 
 # ---- a route stand-in (no solve) -------------------------------------------------------------------

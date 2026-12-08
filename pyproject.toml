@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gravitax"
-version = "1.0.0"
+version = "1.0.1"
 description = "Differentiable Einstein-Boltzmann code in JAX: lensed CMB and lensing-potential spectra and linear and nonlinear matter power spectra with exact derivatives, batched on GPUs; modified gravity through mu and Sigma."
 readme = "README.md"
 license = "MIT"

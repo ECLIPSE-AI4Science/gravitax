@@ -29,7 +29,7 @@ when they are imported; the first GPUDerivatives (or gpu_derivatives call) fixes
 process.
 The environment is put in place in this order, before those modules are imported:
   1. gravitax.gpu_api.apply_setting(setting): preset.env, then gravitax/data/gpu_settings/settings/<setting>.env, both
-     sourced by bash (every E2E_/GX_/MNU_/PKO_/PK_/CMB_/PRESET_/HIGHL_ variable already in the environment is removed first,
+     sourced by bash (every E2E_/GX_/MNU_/PKO_/PK_/CMB_/PRESET_/HIGHL_/PRE_ variable already in the environment is removed first,
      except E2E_ENGINE_DIR).
   2. the variables derived by route_environment:
        GX_GRAD_SETTINGS              the settings file
@@ -593,6 +593,8 @@ class GPUDerivatives:
 
     def __init__(self, setting: str = "default_derivatives", donor: dict | None = None, kernel_device: str = "gpu",
                  tol_factor: float | None = None):
+        if setting not in SETTINGS:
+            raise ValueError("This configuration is not available in this release.")
         donor = {k: float((API.CENTRE if donor is None else donor)[k]) for k in API.SAMPLED}
         env = apply_environment(setting, kernel_device, tol_factor)
         r = _STATE["route"]

@@ -356,7 +356,8 @@ def hmcode2020_table(k, z, P_lin, params, P_cb=None, feedback=False, logT_AGN=7.
 
     P_cb: the cold (CDM + baryon) linear spectrum, default P_lin. feedback: multiply by the AGN-feedback response
     with log10(T_AGN/K) = logT_AGN (params['hmcode_logT_AGN'] replaces it when present). reference_quadrature: adaptive
-    Simpson levels. z_batch: batch size of the map over redshift rows.
+    Simpson levels. z_batch: rows per batch of the map over redshift rows, each batch evaluated in one vectorised call;
+    None (default) means 8 rows per batch.
     """
     dens = _densities(params)
     h = dens["h"]
@@ -381,9 +382,9 @@ def hmcode2020_table(k, z, P_lin, params, P_cb=None, feedback=False, logT_AGN=7.
     h3 = h ** 3
 
     if P_cb is None:
-        ratio = lax.map(lambda zp: _row(kh, zp[1] * h3, None, zp[0], cp), (z, P_lin), batch_size=z_batch)
+        row, xs = (lambda zp: _row(kh, zp[1] * h3, None, zp[0], cp)), (z, P_lin)
     else:
         P_cb = jnp.asarray(P_cb)
-        ratio = lax.map(lambda zp: _row(kh, zp[1] * h3, zp[2] * h3, zp[0], cp), (z, P_lin, P_cb),
-                        batch_size=z_batch)
+        row, xs = (lambda zp: _row(kh, zp[1] * h3, zp[2] * h3, zp[0], cp)), (z, P_lin, P_cb)
+    ratio = lax.map(row, xs, batch_size=8 if z_batch is None else z_batch)
     return P_lin * ratio

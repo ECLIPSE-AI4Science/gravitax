@@ -16,9 +16,30 @@ PKG = Path(G.__file__).resolve().parent / "data" / "gpu_settings"
 
 
 def test_named_settings_available():
-    names = G.available_settings()
-    for n in ("default", "balanced", "analysis", "default_derivatives", "default_pk_small", "accurate_cmb"):
-        assert n in names
+    assert G.available_settings() == ("default", "balanced", "analysis", "accurate_cmb")     # what gpu_spectra runs
+    files = G._setting_files()
+    for n in ("default", "balanced", "analysis", "default_derivatives", "default_pk_derivatives", "accurate_cmb"):
+        assert n in files
+
+
+@pytest.mark.parametrize("name", [s for s in G._setting_files() if s not in ("default", "balanced", "analysis", "accurate_cmb")])
+def test_spectra_refuse_settings_they_do_not_run(name):
+    """gpu_spectra runs at its four settings; every other settings name raises before anything is applied."""
+    with pytest.raises(ValueError, match="not available in this release"):
+        G.GPUSpectra(name)
+    with pytest.raises(ValueError, match="not available in this release"):
+        G.gpu_spectra({k: [v] for k, v in G.CENTRE.items()}, setting=name)
+    assert G._ACTIVE["setting"] is None
+
+
+def test_apply_setting_clears_user_route_variables():
+    """Variables with the route's prefixes (PRE_ included) that were set before the first setting do not reach the route."""
+    code = ("import os, gravitax.gpu_api as G; G.apply_setting('default')\n"
+            "print(os.environ.get('PRE_REC_SOLVE'), os.environ.get('E2E_CHUNK'), os.environ.get('E2E_ENGINE_DIR'))\n")
+    env = dict(os.environ, PRE_REC_SOLVE="x", E2E_CHUNK="7", E2E_ENGINE_DIR="/kept", JAX_PLATFORMS="cpu")
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, cwd=ROOT)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.split()[-3:] == ["None", "None", "/kept"]
 
 
 def test_analysis_is_preset_env_alone():

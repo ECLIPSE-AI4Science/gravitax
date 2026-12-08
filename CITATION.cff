@@ -12,8 +12,8 @@ authors:
     given-names: "Alessio"
     email: "alessio.spuriomancini@rhul.ac.uk"
     affiliation: "Royal Holloway, University of London"
-version: "1.0.0"
-date-released: "2026-12-04"
+version: "1.0.1"
+date-released: "2026-12-08"
 license: MIT
 repository-code: "https://github.com/ECLIPSE-AI4Science/gravitax"
 url: "https://eclipse-ai4science.github.io/gravitax/"

@@ -239,11 +239,12 @@ def compute_lensed_cls(ells, dl_tt, dl_ee, dl_te, dl_pp, lmax=None, ntheta=None,
         Lensing potential [L(L+1)]^2 C_L^{pp}/(2pi).
     lmax : int, optional
         Maximum multipole (default: max of ells). It truncates the unlensed input and
-        sets the lensed-output extent.
+        sets the lensed-output extent. The lensed spectra near the largest multipole need unlensed power above it:
+        for lensed spectra up to l_max, pass unlensed spectra up to l_max + 1000 and keep the output up to l_max
+        (get_results does this).
     ntheta : int, optional
         Number of Gauss-Legendre quadrature points. Default None: ``default_ntheta(lmax)`` (4096 up to lmax 3000,
         8192 up to 6000, 16384 above).
-        Extend the unlensed input above the output l_max for converged output.
     tables : dict, optional
         Precomputed lensing_tables(lmax, ntheta) (same lmax and ntheta). Default None builds them here.
 

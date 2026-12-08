@@ -27,7 +27,7 @@ gravitax.thermodynamics  : RECFAST recombination, reionization, visibility.
 gravitax.parallel        : pmap CPU parallelism utilities.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 import os as _os
 
