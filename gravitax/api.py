@@ -417,7 +417,8 @@ def get_results(pars):
                              N_tau=pars.N_tau,
                              rtol=pars.rtol, atol=pars.atol,
                              n_devices=pars.n_devices,
-                             chunk_size=pars.chunk_size)
+                             chunk_size=pars.chunk_size,
+                             bessel_dx=0.1)   # spacing in x of the tabulated spherical Bessel functions
 
     # Compute lensed spectra if requested. Thread the unlensed BB (tensor BB;
     # zero for scalars) into the spin-2 <EE+-BB> lensing so the lensed total BB =

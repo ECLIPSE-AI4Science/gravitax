@@ -1,7 +1,8 @@
 """Example 02 — matter power spectrum P(k) and sigma_8.
 
 Computes the linear matter power spectrum at z=0 and the derived sigma_8 at the
-Planck 2018 fiducial cosmology, and saves a log-log plot.
+Planck 2018 fiducial cosmology with compute_pk's performance preset, and saves a
+log-log plot.
 
     python examples/02_matter_power_and_sigma8.py
 """
@@ -13,16 +14,17 @@ import matplotlib.pyplot as plt
 from gravitax.params import CosmologicalParams
 from gravitax.background import compute_background
 from gravitax.thermodynamics import compute_thermodynamics
-from gravitax.power_spectrum import compute_pk, sigma8
+from gravitax.power_spectrum import compute_pk, sigma8, PK_PERFORMANCE_RECOMB_SPLIT
 
 
 def main():
     params = CosmologicalParams().to_dict()  # Planck 2018 fiducial
     bg = compute_background(params=params)
-    thermo = compute_thermodynamics(bg=bg, params=params)
+    # the thermodynamics that compute_pk's performance preset takes
+    thermo = compute_thermodynamics(bg=bg, params=params, recomb_split=PK_PERFORMANCE_RECOMB_SPLIT)
 
     print("Computing P(k)...")
-    pk = compute_pk(bg, thermo, params)   # dict: 'k' (Mpc^-1), 'P_k' (n_z, n_k)
+    pk = compute_pk(bg, thermo, params, precision="performance")   # dict: 'k' (Mpc^-1), 'P_k' (n_z, n_k)
     k = np.asarray(pk["k"])
     p_z0 = np.asarray(pk["P_k"])[0]       # z = 0
 

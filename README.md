@@ -38,6 +38,7 @@ It requires Linux, an NVIDIA GPU, CUDA 12 with `nvcc` on `PATH`, and a host C++ 
 from gravitax import set_params, get_results, compute_pk
 from gravitax.background import compute_background
 from gravitax.thermodynamics import compute_thermodynamics
+from gravitax.power_spectrum import PK_PERFORMANCE_RECOMB_SPLIT
 
 pars = set_params(H0=67.36, ombh2=0.02237, omch2=0.1200, As=2.1e-9, ns=0.9649, tau=0.0544,
                   lmax=2500, lens_potential_accuracy=1)       # lens_potential_accuracy > 0 turns lensing on
@@ -48,11 +49,14 @@ phi_phi = spectra["lens_potential"][:, 0]                     # [L(L+1)]^2 C_L^p
 
 p = pars.to_cosmo_params()                                    # the same cosmology as a dictionary
 bg = compute_background(p)
-pk = compute_pk(bg, compute_thermodynamics(bg, p), p)         # linear P(k, z), by default at z = 0
+thermo_pk = compute_thermodynamics(bg, p, recomb_split=PK_PERFORMANCE_RECOMB_SPLIT)
+pk = compute_pk(bg, thermo_pk, p, precision="performance")    # linear P(k, z), by default at z = 0
 pk["k"], pk["P_k"][0], pk["sigma_8"][0]                       # k [1/Mpc], P(k) [Mpc^3], sigma_8
 ```
 
-The first call compiles the solver. Later calls reuse it. The package is quiet by default: `gravitax.set_verbose(True)`
+The first call compiles the solver. Later calls reuse it. `compute_pk` runs here with `precision="performance"`, a
+faster configuration of its solve, which takes the thermodynamics built with `recomb_split=PK_PERFORMANCE_RECOMB_SPLIT`.
+The package is quiet by default: `gravitax.set_verbose(True)`
 (or `GRAVITAX_VERBOSE=1`) prints progress messages and the output of the GPU kernel builds. The CPU functions take
 their numerical settings as keyword arguments; `gravitax.presets` bundles them into presets (see the
 [documentation](https://eclipse-ai4science.github.io/gravitax/settings.html)).
@@ -64,7 +68,7 @@ their numerical settings as keyword arguments; `gravitax.presets` bundles them i
 correction). HMcode needs the linear spectrum up to k = 100 h/Mpc, hence the larger `kmax` (in 1/Mpc):
 
 ```python
-pk_nl = compute_pk(bg, compute_thermodynamics(bg, p), p, kmax=70.0, nonlinear="hmcode2020")
+pk_nl = compute_pk(bg, thermo_pk, p, kmax=70.0, nonlinear="hmcode2020", precision="performance")
 pk_nl["P_nl"][0]                                              # HMcode-2020 P(k) at z = 0 [Mpc^3]
 ```
 
@@ -84,7 +88,7 @@ mg = {"lna_edges": [np.log(1 / 4), np.log(1 / 2), 0.5],     # z = 3 to 1, then z
       "Sigma_pix": [[-0.05, 0.15], [0.1, 0.05]]}              # Sigma - 1
 q = {**p, "modified_gravity": mg}
 bg_mg = compute_background(q)
-cls_mg = compute_cls(bg_mg, compute_thermodynamics(bg_mg, q), q)   # unlensed Dl_TT, Dl_EE, Dl_TE and Dl_pp
+cls_mg = compute_cls(bg_mg, compute_thermodynamics(bg_mg, q), q, bessel_dx=0.1)   # unlensed Dl_TT, Dl_EE, Dl_TE, Dl_pp
 ```
 
 Derivatives with respect to the bin amplitudes are available in the same way as for the cosmological parameters.
@@ -107,7 +111,8 @@ out["tt"], out["ee"], out["te"], out["pp"] # lensed D_l [muK^2] and lensing pote
 out["status"]                             # per-cosmology status
 ```
 
-`gpu_derivatives` returns the same spectra and their exact derivatives.
+`gpu_derivatives` returns the same spectra and their exact derivatives. It runs at its own setting, so call it in a
+Python process of its own.
 
 ```python
 from gravitax import gpu_derivatives
@@ -132,9 +137,10 @@ pk["d_pk"]                                 # shape (2, 5, 400): dP(k) along pk["
 
 ## Derivatives
 
-Every output comes with exact derivatives. On the GPU, `gpu_derivatives` returns the CMB spectra together with their
-derivatives, and `gpu_pk_derivatives` the linear matter power spectrum with its derivatives (see above). The CPU functions can be differentiated directly with JAX: for example, the derivative of
-sigma_8 with respect to omega_c h^2, continuing from the quick start:
+On the GPU, `gpu_derivatives` returns the CMB spectra together with their exact
+derivatives, and `gpu_pk_derivatives` the linear matter power spectrum with its exact derivatives (see above). On the CPU,
+`compute_pk` and `compute_cls_and_pk` can be differentiated directly with JAX (`jax.jacfwd`, `jax.jvp`): for example, the
+derivative of sigma_8 with respect to omega_c h^2, continuing from the quick start:
 
 ```python
 import jax
@@ -142,10 +148,17 @@ import jax
 def sigma8_of(omch2):
     q = {**p, "omega_c_h2": omch2}
     bg = compute_background(q)
-    return compute_pk(bg, compute_thermodynamics(bg, q), q)["sigma_8"][0]
+    thermo_pk = compute_thermodynamics(bg, q, recomb_split=PK_PERFORMANCE_RECOMB_SPLIT)
+    return compute_pk(bg, thermo_pk, q, precision="performance")["sigma_8"][0]
 
 dsigma8_domch2 = jax.jacfwd(sigma8_of)(0.1200)
 ```
+
+`compute_cls` is differentiated with its default options on grids fixed at a reference cosmology: the output time grid,
+the fine wavenumber
+grid and the range of the Bessel tables are computed once and passed as the keywords `tau_out`, `k_fine` and
+`bessel_xmax` (see the API reference). [`examples/03_differentiable_gradient.py`](examples/03_differentiable_gradient.py)
+shows the steps and checks the derivative against finite differences.
 
 ## Documentation and tutorial
 
@@ -154,7 +167,7 @@ dsigma8_domch2 = jax.jacfwd(sigma8_of)(0.1200)
   spectra with their exact derivatives on a GPU and a Fisher forecast.
 - [`examples/matter_power_spectrum.ipynb`](examples/matter_power_spectrum.ipynb): the linear matter power spectrum with
   its exact derivatives on a GPU, and the HALOFIT nonlinear spectrum.
-- [`examples/`](examples/): short scripts for the CMB spectra, P(k) with sigma_8, and exact gradients.
+- [`examples/`](examples/): short scripts for the CMB spectra, P(k) with sigma_8, and a gradient by automatic differentiation.
 
 ## Citation
 

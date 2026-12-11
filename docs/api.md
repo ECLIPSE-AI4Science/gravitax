@@ -16,10 +16,14 @@ D_ℓ convention, D_ℓ = ℓ(ℓ+1) C_ℓ / 2π, in μK², and the lensing pote
 
 ## JAX route
 
-The functions in this section run one cosmology at a time on a CPU or a GPU and
-are differentiable.
+The functions in this section run one cosmology at a time on a CPU or a GPU.
+`compute_pk`, `compute_cls_and_pk` and `compute_lensed_cls` can be differentiated with
+`jax.jacfwd` and `jax.jvp`. `compute_cls` is differentiated on grids fixed at a reference
+cosmology, passed as the keywords `tau_out`, `k_fine` and `bessel_xmax` (see `compute_cls`
+below). `set_params` and `get_results` evaluate one cosmology; for derivatives, use the
+functions below them.
 
-```{py:function} gravitax.set_params(H0=67.36, ombh2=0.02237, omch2=0.1200, tau=0.0544, ns=0.9649, As=2.1e-9, mnu=0.0, nnu=3.044, YHe=0.245, TCMB=2.7255, lmax=2500, pivot_scalar=0.05, nrun=0.0, omk=0.0, neutrino_hierarchy='degenerate', num_massive_neutrinos=1, lens_potential_accuracy=0, rtol=1e-6, atol=1e-10, n_devices=None, chunk_size=64, r=0.0, nt=None, pivot_tensor=0.05, w=-1.0, wa=0.0, cs2_fld=1.0, dark_energy_model='fluid', deltazrei=0.5, helium_redshift=3.5, helium_delta_redshift=0.4, reion_exponent=1.5, nonlinear=False, cosmomc_theta=None, zrei=None)
+```{py:function} gravitax.set_params(H0=67.36, ombh2=0.02237, omch2=0.1200, tau=0.0544, ns=0.9649, As=2.1e-9, mnu=0.0, nnu=3.044, YHe=0.245, TCMB=2.7255, lmax=2500, pivot_scalar=0.05, nrun=0.0, omk=0.0, neutrino_hierarchy='degenerate', num_massive_neutrinos=1, lens_potential_accuracy=0, rtol=1e-6, atol=1e-10, n_devices=None, chunk_size=64, w=-1.0, wa=0.0, cs2_fld=1.0, dark_energy_model='fluid', deltazrei=0.5, helium_redshift=3.5, helium_delta_redshift=0.4, reion_exponent=1.5, nonlinear=False, cosmomc_theta=None, zrei=None)
 Build the parameter container for one cosmology.
 
 The cosmological parameters are the Hubble constant `H0` in km/s/Mpc, the
@@ -67,7 +71,18 @@ Rosenbrock solver directly.
 :param bg: background dictionary.
 :param thermo: thermodynamics dictionary.
 :param params: cosmological parameters, from `BoltzmannParams.to_cosmo_params()`.
+:param tau_out: the output time grid of the perturbation solve, in Mpc. The default `None` places it from the cosmology.
+:param k_fine: the fine wavenumber grid of the line-of-sight integral, in Mpc⁻¹. The default `None` places it from the cosmology.
+:param bessel_xmax: the largest argument of the spherical-Bessel tables. The default `None` sets it from the cosmology.
+:param bessel_dx: the spacing in x of the spherical-Bessel tables. The default is 0.01; `get_results` and the examples use 0.1, which lowers the memory use.
 :returns: a dictionary with the multipoles `'ells'` (starting at 2) and the spectra `'Dl_TT'`, `'Dl_EE'`, `'Dl_TE'` and `'Dl_pp'`.
+
+To differentiate `compute_cls` with `jax.jacfwd` or `jax.jvp`, call it with its default options, compute `tau_out`
+(`gravitax.grids.place_tau_nodes`),
+`k_fine` (`gravitax.grids.place_k_nodes` with `purpose='envelope'` over the wavenumbers 1e-5 to 0.5 Mpc⁻¹) and
+`bessel_xmax` (`k_fine[-1]` times the conformal time from the first output time to today, `tau0 - tau_out[0]`, plus 2)
+once at a reference cosmology, and pass them as keywords; build the thermodynamics with `z_re_fixed` at the reference value.
+`examples/03_differentiable_gradient.py` shows the steps.
 ```
 
 ```{py:function} gravitax.compute_lensed_cls(ells, dl_tt, dl_ee, dl_te, dl_pp, lmax=None, ntheta=None, dl_bb=0.0, tables=None)
@@ -89,7 +104,7 @@ The lensed spectra near the largest multipole need unlensed power above it: for 
 ℓ_max, pass unlensed spectra up to ℓ_max + 1000 and keep the output up to ℓ_max. `get_results` does this.
 ```
 
-```{py:function} gravitax.compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None, solver=None, nonlinear=False, **options)
+```{py:function} gravitax.compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None, solver=None, nonlinear=False, precision=None, **options)
 Linear matter power spectrum P(k, z), from a separate perturbation solve,
 differentiable.
 
@@ -99,6 +114,7 @@ differentiable.
 :param z_arr: redshifts. The default is `[0.0]`.
 :param kmax: largest wavenumber in Mpc⁻¹.
 :param nk: number of logarithmically spaced wavenumbers.
+:param precision: None (default) or 'performance', a faster configuration of the solve; with 'performance', build the thermodynamics with recomb_split=gravitax.power_spectrum.PK_PERFORMANCE_RECOMB_SPLIT.
 :param nonlinear: `False` (default), `'hmcode2020'`, `'hmcode2016'` or `'halofit'` (alias `'takahashi'`; Takahashi et al. 2012 with the Bird et al. 2012 massive-neutrino correction): the nonlinear model; its spectrum is returned under `'P_nl'` (shape `(nz, nk)`, Mpc³).
 :returns: a dictionary with `'k'` (Mpc⁻¹), `'z'`, `'P_k'` (shape `(nz, nk)`, Mpc³; the CDM plus baryon spectrum, equal to `'P_cb'`), `'P_m'` (total matter, including the massive-neutrino perturbation), the transfer functions `'T_cdm'`, `'T_b'` and `'T_total'`, and `'sigma_8'` of shape `(nz,)`.
 ```

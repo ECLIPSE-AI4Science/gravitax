@@ -12,6 +12,7 @@ solver.
 from gravitax import set_params, get_results, compute_pk
 from gravitax.background import compute_background
 from gravitax.thermodynamics import compute_thermodynamics
+from gravitax.power_spectrum import PK_PERFORMANCE_RECOMB_SPLIT
 
 pars = set_params(H0=67.36, ombh2=0.02237, omch2=0.1200,
                   As=2.1e-9, ns=0.9649, tau=0.0544,
@@ -26,13 +27,16 @@ print(lensed[220, 0])        # lensed D_l^TT at l = 220
 # Linear matter power spectrum and sigma_8 (a separate perturbation solve).
 p = pars.to_cosmo_params()
 bg = compute_background(p)
-thermo = compute_thermodynamics(bg, p)
-pk = compute_pk(bg, thermo, p)
+thermo_pk = compute_thermodynamics(bg, p, recomb_split=PK_PERFORMANCE_RECOMB_SPLIT)
+pk = compute_pk(bg, thermo_pk, p, precision="performance")
 print(pk["sigma_8"][0])      # sigma_8 at z = 0
 ```
 
-Every output comes with exact derivatives. The CPU functions can be differentiated directly with JAX: for
-example, the derivative of σ₈ with respect to ω_c h², continuing from the example above:
+`compute_pk` runs here with `precision="performance"`, a faster configuration of its solve, which takes the
+thermodynamics built with `recomb_split=PK_PERFORMANCE_RECOMB_SPLIT`.
+
+`compute_pk` and `compute_cls_and_pk` can be differentiated directly with JAX: for example, the
+derivative of σ₈ with respect to ω_c h², continuing from the example above:
 
 ```python
 import jax
@@ -40,10 +44,16 @@ import jax
 def sigma8_of(omch2):
     q = {**p, "omega_c_h2": omch2}
     bg = compute_background(q)
-    return compute_pk(bg, compute_thermodynamics(bg, q), q)["sigma_8"][0]
+    thermo_pk = compute_thermodynamics(bg, q, recomb_split=PK_PERFORMANCE_RECOMB_SPLIT)
+    return compute_pk(bg, thermo_pk, q, precision="performance")["sigma_8"][0]
 
 dsigma8_domch2 = jax.jacfwd(sigma8_of)(0.1200)
 ```
+
+`compute_cls` is differentiated with its default options on grids fixed at a reference cosmology, passed as the keywords
+`tau_out`,
+`k_fine` and `bessel_xmax` (see the [API reference](api.md));
+`examples/03_differentiable_gradient.py` in the repository shows the steps.
 
 ## 2. GPU route: spectra for a batch of cosmologies
 
@@ -67,7 +77,7 @@ out["pp"]                        # [L(L+1)]^2 C_L^phiphi / 2pi, shape (B, n_ell)
 ## 3. GPU route: spectra with their exact derivatives
 
 `gpu_derivatives` returns the same spectra together with their exact
-derivatives.
+derivatives. It runs at its own setting, so call it in a Python process of its own.
 ```python
 from gravitax import gpu_derivatives
 

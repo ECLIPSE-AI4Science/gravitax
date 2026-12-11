@@ -77,11 +77,18 @@ keyword: splat a preset into the call with `resolve_precision`.
 The remaining presets are described in the docstring of `gravitax.presets`.
 
 ```python
+from gravitax import set_params
+from gravitax.background import compute_background
+from gravitax.thermodynamics import compute_thermodynamics
 from gravitax.presets import resolve_precision
 from gravitax.assembly import compute_cls
-out = compute_cls(bg, thermo, params, **resolve_precision('kvaerno5'))      # uniform tolerance
-out = compute_cls(bg, thermo, params)                                        # the preset 'kvaerno5_per_k'
-out = compute_cls(bg, thermo, params, **resolve_precision('reference'))     # accuracy reference
+
+params = set_params().to_cosmo_params()      # the default cosmology as a dictionary
+bg = compute_background(params)
+thermo = compute_thermodynamics(bg, params)
+out = compute_cls(bg, thermo, params, bessel_dx=0.1, **resolve_precision('kvaerno5'))    # uniform tolerance
+out = compute_cls(bg, thermo, params, bessel_dx=0.1)                                     # the preset 'kvaerno5_per_k'
+out = compute_cls(bg, thermo, params, bessel_dx=0.1, **resolve_precision('reference'))   # accuracy reference
 ```
 
 These presets are separate from the named settings of the GPU route above.

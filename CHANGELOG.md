@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.2
+
+- `get_results` tabulates the spherical Bessel functions on a coarser grid in x (`bessel_dx=0.1`), which lowers its
+  memory use.
+- `examples/03_differentiable_gradient.py` computes the grids that `compute_cls` integrates on (the output time grid, the
+  fine wavenumber grid and the range of the Bessel tables) once at the fiducial cosmology, passes them as keywords with a
+  Bessel-table spacing `bessel_dx=0.1`, and leaves the ODE wavenumbers to `compute_cls`.
+- The documentation states how each CPU function is differentiated with JAX: `compute_pk`, `compute_cls_and_pk` and
+  `compute_lensed_cls` directly, `compute_cls` on grids fixed at a reference cosmology through the keywords `tau_out`,
+  `k_fine` and `bessel_xmax`.
+- The documented signature of `set_params` no longer lists `r`, `nt` and `pivot_tensor`.
+- The README and the quickstart state that `gpu_derivatives`, like `gpu_pk_derivatives`, runs in a Python process of its
+  own.
+- The code blocks of the documentation that call `compute_cls` pass `bessel_dx=0.1`, and the API reference describes the
+  keyword.
+- `examples/README.md` states that examples 01 and 02 need matplotlib.
+- The documentation's `compute_pk` examples use `precision='performance'`; `api.md` describes the keyword.
+- Apart from `get_results`, the package code is that of 1.0.1, and so are its results.
+
 ## 1.0.1
 
 - `gpu_spectra`, `gpu_derivatives` and `gpu_pk_derivatives` accept only the settings they run (`gpu_spectra`: `default`,
