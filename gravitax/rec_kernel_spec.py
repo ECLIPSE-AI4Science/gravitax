@@ -31,14 +31,17 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 import diffrax
+from gravitax.solver_status import diffeqsolve as _diffeqsolve
 
 from gravitax.constants import c_SI, G, Mpc_in_m, m_H
 from gravitax import thermodynamics as TH
+from gravitax.solver_status import _solve_lane
 
 REC_Z0 = 2800.0
 REC_Z1 = 0.0
 REC_SAVE_Z = TH._REC_Z_ARR_NP[TH._REC_Z_ODE_START_IDX:].copy()          # (11201,) 2800 -> 0
-assert REC_SAVE_Z.shape == (11201,) and REC_SAVE_Z[0] == REC_Z0 and REC_SAVE_Z[-1] == REC_Z1
+if not (REC_SAVE_Z.shape == (11201,) and REC_SAVE_Z[0] == REC_Z0 and REC_SAVE_Z[-1] == REC_Z1):
+    raise AssertionError
 REC_P_NAMES = ("T_cmb", "f_He", "Nnow", "H0_SI", "omega_m", "z_eq", "grho_rad", "grho_m", "grhov")
 REC_NVAR = 3
 
@@ -161,15 +164,17 @@ def rec_dense(p, n_segments=16000, tab=None):
     return rec_segscan(p, dense_cfg, tab)
 
 
-def rec_converged(p, rtol=1e-8, atol=1e-11, max_steps=1_000_000):
-    """Adaptive Kvaerno5 on rec_flat. Returns (ys (11201, 3), stats)."""
-    sol = diffrax.diffeqsolve(
+def rec_converged(p, rtol=1e-8, atol=1e-11, max_steps=1_000_000, return_status=False):
+    """Adaptive Kvaerno5 on rec_flat. Returns (ys (11201, 3), stats), ys NaN where the solve stopped early; with
+    return_status=True (ys, stats, status), status an int32 scalar (0 complete, 1 max_steps reached, 2 step size too
+    small, 3 other failure)."""
+    sol, status = _solve_lane(_diffeqsolve(
         diffrax.ODETerm(lambda z, y, args: rec_flat(z, y, p)), diffrax.Kvaerno5(),
         t0=REC_Z0, t1=REC_Z1, dt0=-0.01, y0=rec_y0(p),
         saveat=diffrax.SaveAt(ts=jnp.asarray(REC_SAVE_Z)),
         stepsize_controller=diffrax.PIDController(rtol=rtol, atol=atol),
-        max_steps=max_steps, adjoint=diffrax.DirectAdjoint())
-    return sol.ys, sol.stats
+        max_steps=max_steps, adjoint=diffrax.DirectAdjoint(), throw=False))
+    return (sol.ys, sol.stats, status) if return_status else (sol.ys, sol.stats)
 
 
 def build_rec_inputs(theta_list, params_fn=None, seg_cfg=None):
@@ -186,7 +191,7 @@ def build_rec_inputs(theta_list, params_fn=None, seg_cfg=None):
     P = jnp.asarray(np.stack(P))
     out = dict(p=np.asarray(P), y0=np.asarray(jax.vmap(rec_y0)(P)), save_z=REC_SAVE_Z, t0=REC_Z0, t1=REC_Z1,
                p_names=np.array(REC_P_NAMES), z_arr=TH._REC_Z_ARR_NP,
-               tmat_floor_rates_only=TH._TMAT_FLOOR_RATES_ONLY, he_override=TH._HE_OVERRIDE,
+               tmat_floor_rates_only=True, he_override='none',
                seg_cfg=repr(dict(TH.CL_SAFE_RECOMB_SEGSCAN_FULL if seg_cfg is None else seg_cfg)),
                ref_cfg=repr(REC_DENSE_CFG))
     runs = dict(seg=jax.jit(jax.vmap(lambda p: rec_segscan(p, seg_cfg))),

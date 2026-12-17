@@ -1,8 +1,8 @@
 """Parity test for the N_k_fine kwarg of compute_cls.
 
-compute_cls(...) and compute_cls(..., N_k_fine=6000) must produce
-bit-identical C_l at fiducial cosmology — N_k_fine=6000 is the
-default.
+compute_cls(...) and compute_cls(..., N_k_fine=3000) must produce
+bit-identical C_l at fiducial cosmology — N_k_fine=3000 is the
+default (6000 until 1.0.1).
 """
 import numpy as np
 import pytest
@@ -28,27 +28,27 @@ FIDUCIAL = {
 
 
 @pytest.mark.slow
-def test_n_k_fine_default_matches_explicit_6000():
-    """compute_cls() and compute_cls(N_k_fine=6000) bit-identical."""
+def test_n_k_fine_default_matches_explicit_3000():
+    """compute_cls() and compute_cls(N_k_fine=3000) bit-identical."""
     bg = compute_background(FIDUCIAL)
     thermo = compute_thermodynamics(bg, FIDUCIAL)
 
     res_default = compute_cls(bg, thermo, FIDUCIAL, source_cache_dir=None)
     res_explicit = compute_cls(bg, thermo, FIDUCIAL,
-                               N_k_fine=6000, source_cache_dir=None)
+                               N_k_fine=3000, source_cache_dir=None)
 
     np.testing.assert_array_equal(
         np.asarray(res_default['Dl_TT']),
         np.asarray(res_explicit['Dl_TT']),
-        err_msg='Dl_TT not bit-identical between default and N_k_fine=6000',
+        err_msg='Dl_TT not bit-identical between default and N_k_fine=3000',
     )
     np.testing.assert_array_equal(
         np.asarray(res_default['Dl_EE']),
         np.asarray(res_explicit['Dl_EE']),
-        err_msg='Dl_EE not bit-identical between default and N_k_fine=6000',
+        err_msg='Dl_EE not bit-identical between default and N_k_fine=3000',
     )
     np.testing.assert_array_equal(
         np.asarray(res_default['Dl_TE']),
         np.asarray(res_explicit['Dl_TE']),
-        err_msg='Dl_TE not bit-identical between default and N_k_fine=6000',
+        err_msg='Dl_TE not bit-identical between default and N_k_fine=3000',
     )

@@ -70,7 +70,8 @@ def nu_background(a, amnu, nq=3):
     # Q_MAX = 30 cuts the integral at q = 30. The tail beyond the cut has a relative size of about 5e-10 of the
     # massless integral (7 pi^4 / 120; e^-30 ≈ 9e-14 is only the Fermi-Dirac factor at the cut, and the q^3 weight
     # raises the tail integral to about 2.8e-9). For the massive integrands it stays below 4e-9 up to a * amnu = 100.
-    from gravitax.utils import GL_NODES_128, GL_WEIGHTS_128
+    from gravitax.utils import gl128
+    GL_NODES_128, GL_WEIGHTS_128 = gl128()
     Q_MAX = 30.0
     fermi_dirac_const = 5.682196976983475  # 7*pi^4/120
     u = GL_NODES_128
@@ -322,7 +323,7 @@ def conformal_time(a, bg):
     return jnp.squeeze(jax.vmap(eta_at)(scale))
 
 
-_GL8_X, _GL8_W = (jnp.asarray(v) for v in np.polynomial.legendre.leggauss(8))
+_GL8_X_NP, _GL8_W_NP = np.polynomial.legendre.leggauss(8)      # numpy at import; JAX arrays on first use (utils.jax_constant)
 
 
 def conformal_time_cumulative(a, bg):
@@ -339,6 +340,8 @@ def conformal_time_cumulative(a, bg):
     eta_first = _integrate_from_zero(deta_da, a[0])
     left, right = a[:-1], a[1:]
     centre, halfwidth = 0.5 * (right + left), 0.5 * (right - left)
+    from gravitax.utils import jax_constant
+    _GL8_X, _GL8_W = jax_constant("gl8_x", _GL8_X_NP), jax_constant("gl8_w", _GL8_W_NP)
     abscissae = centre[:, None] + halfwidth[:, None] * _GL8_X[None, :]
     increments = halfwidth * (deta_da(abscissae.reshape(-1)).reshape(abscissae.shape) @ _GL8_W)
     return jnp.concatenate([eta_first[None], eta_first + jnp.cumsum(increments)])

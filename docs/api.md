@@ -3,7 +3,8 @@
 This page documents the public functions and classes of GRAVITAX: the JAX
 route (`set_params`, `get_results`, `compute_cls`, `compute_lensed_cls`,
 `compute_pk`, `compute_cls_and_pk`) and the GPU route (`gpu_spectra`,
-`GPUSpectra`, `gpu_derivatives`, `GPUDerivatives`). For installation see
+`GPUSpectra`, `gpu_derivatives`, `GPUDerivatives`), and the two wrappers that make them usable with `jax.grad`
+(`grad_via_jacfwd`, `gpu_function`). For installation see
 [Installation](installation.md); for examples see the [Quickstart](quickstart.md).
 
 ```python
@@ -16,14 +17,10 @@ D_ℓ convention, D_ℓ = ℓ(ℓ+1) C_ℓ / 2π, in μK², and the lensing pote
 
 ## JAX route
 
-The functions in this section run one cosmology at a time on a CPU or a GPU.
-`compute_pk`, `compute_cls_and_pk` and `compute_lensed_cls` can be differentiated with
-`jax.jacfwd` and `jax.jvp`. `compute_cls` is differentiated on grids fixed at a reference
-cosmology, passed as the keywords `tau_out`, `k_fine` and `bessel_xmax` (see `compute_cls`
-below). `set_params` and `get_results` evaluate one cosmology; for derivatives, use the
-functions below them.
+The functions in this section run one cosmology at a time on a CPU or a GPU and
+are differentiable.
 
-```{py:function} gravitax.set_params(H0=67.36, ombh2=0.02237, omch2=0.1200, tau=0.0544, ns=0.9649, As=2.1e-9, mnu=0.0, nnu=3.044, YHe=0.245, TCMB=2.7255, lmax=2500, pivot_scalar=0.05, nrun=0.0, omk=0.0, neutrino_hierarchy='degenerate', num_massive_neutrinos=1, lens_potential_accuracy=0, rtol=1e-6, atol=1e-10, n_devices=None, chunk_size=64, w=-1.0, wa=0.0, cs2_fld=1.0, dark_energy_model='fluid', deltazrei=0.5, helium_redshift=3.5, helium_delta_redshift=0.4, reion_exponent=1.5, nonlinear=False, cosmomc_theta=None, zrei=None)
+```{py:function} gravitax.set_params(H0=67.36, ombh2=0.02237, omch2=0.1200, tau=0.0544, ns=0.9649, As=2.1e-9, mnu=0.0, nnu=3.044, YHe=0.245, TCMB=2.7255, lmax=2500, pivot_scalar=0.05, nrun=0.0, omk=0.0, neutrino_hierarchy='degenerate', num_massive_neutrinos=1, lens_potential_accuracy=0, rtol=1e-6, atol=1e-10, n_devices=None, chunk_size=None, r=0.0, nt=None, pivot_tensor=0.05, w=-1.0, wa=0.0, cs2_fld=1.0, dark_energy_model='fluid', deltazrei=0.5, helium_redshift=3.5, helium_delta_redshift=0.4, reion_exponent=1.5, nonlinear=False, cosmomc_theta=None, zrei=None)
 Build the parameter container for one cosmology.
 
 The cosmological parameters are the Hubble constant `H0` in km/s/Mpc, the
@@ -62,27 +59,19 @@ Unlensed CMB spectra from the background, the thermodynamics and the
 parameters, as dictionaries from `gravitax.background.compute_background` and
 `gravitax.thermodynamics.compute_thermodynamics`.
 
-Called with no options, `compute_cls` uses the Kvaerno5 solver with per-k
-tolerances. The preset `'reference'` (alias `'high'`) is selected with
-`compute_cls(bg, thermo, params, **resolve_precision('reference'))`, with
-`resolve_precision` from `gravitax.presets`. `solver='rodas5p'` selects the
-Rosenbrock solver directly.
+Called with no options, `compute_cls` integrates each wavenumber with the Rosenbrock method Rodas5P (the adaptive
+solver of gradsolve) and per-k tolerances: the preset `'default'`. `solver='kvaerno5'` selects the Kvaerno5 solver
+with its own per-k tolerances (the preset `'kvaerno5_per_k'`). The preset `'reference'` (alias `'high'`) is selected
+with `compute_cls(bg, thermo, params, **resolve_precision('reference'))`, with `resolve_precision` from
+`gravitax.presets`. `parallel_mode` sets how the wavenumbers are distributed (`'chunked'`, the default, `'vmap'` or
+`'sequential'`); derivatives are taken with `'chunked'` or `'vmap'`.
 
 :param bg: background dictionary.
 :param thermo: thermodynamics dictionary.
 :param params: cosmological parameters, from `BoltzmannParams.to_cosmo_params()`.
-:param tau_out: the output time grid of the perturbation solve, in Mpc. The default `None` places it from the cosmology.
-:param k_fine: the fine wavenumber grid of the line-of-sight integral, in Mpc⁻¹. The default `None` places it from the cosmology.
-:param bessel_xmax: the largest argument of the spherical-Bessel tables. The default `None` sets it from the cosmology.
-:param bessel_dx: the spacing in x of the spherical-Bessel tables. The default is 0.01; `get_results` and the examples use 0.1, which lowers the memory use.
-:returns: a dictionary with the multipoles `'ells'` (starting at 2) and the spectra `'Dl_TT'`, `'Dl_EE'`, `'Dl_TE'` and `'Dl_pp'`.
+:returns: a dictionary with the multipoles `'ells'` (starting at 2), the spectra `'Dl_TT'`, `'Dl_EE'`, `'Dl_TE'` and `'Dl_pp'`, and `'solver_status'`.
 
-To differentiate `compute_cls` with `jax.jacfwd` or `jax.jvp`, call it with its default options, compute `tau_out`
-(`gravitax.grids.place_tau_nodes`),
-`k_fine` (`gravitax.grids.place_k_nodes` with `purpose='envelope'` over the wavenumbers 1e-5 to 0.5 Mpc⁻¹) and
-`bessel_xmax` (`k_fine[-1]` times the conformal time from the first output time to today, `tau0 - tau_out[0]`, plus 2)
-once at a reference cosmology, and pass them as keywords; build the thermodynamics with `z_re_fixed` at the reference value.
-`examples/03_differentiable_gradient.py` shows the steps.
+`'solver_status'` is a float64 scalar, the worst status over the ODE solves of the call: 0.0 complete, 1.0 `max_steps` reached, 2.0 step size too small, 3.0 any other solver failure. The spectra of a solve that did not complete are NaN. Called directly, `compute_cls` raises `RuntimeError` in that case, with the first failing wavenumber in the message. Called under `jax.jit`, `jax.vmap` or a derivative transform, it does not raise: the spectra are NaN and `'solver_status'` says why. `compute_cls_batch` never raises: its `'solver_status'` has shape `(B,)`, one value per cosmology.
 ```
 
 ```{py:function} gravitax.compute_lensed_cls(ells, dl_tt, dl_ee, dl_te, dl_pp, lmax=None, ntheta=None, dl_bb=0.0, tables=None)
@@ -104,7 +93,7 @@ The lensed spectra near the largest multipole need unlensed power above it: for 
 ℓ_max, pass unlensed spectra up to ℓ_max + 1000 and keep the output up to ℓ_max. `get_results` does this.
 ```
 
-```{py:function} gravitax.compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None, solver=None, nonlinear=False, precision=None, **options)
+```{py:function} gravitax.compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None, solver=None, nonlinear=False, **options)
 Linear matter power spectrum P(k, z), from a separate perturbation solve,
 differentiable.
 
@@ -114,16 +103,17 @@ differentiable.
 :param z_arr: redshifts. The default is `[0.0]`.
 :param kmax: largest wavenumber in Mpc⁻¹.
 :param nk: number of logarithmically spaced wavenumbers.
-:param precision: None (default) or 'performance', a faster configuration of the solve; with 'performance', build the thermodynamics with recomb_split=gravitax.power_spectrum.PK_PERFORMANCE_RECOMB_SPLIT.
 :param nonlinear: `False` (default), `'hmcode2020'`, `'hmcode2016'` or `'halofit'` (alias `'takahashi'`; Takahashi et al. 2012 with the Bird et al. 2012 massive-neutrino correction): the nonlinear model; its spectrum is returned under `'P_nl'` (shape `(nz, nk)`, Mpc³).
-:returns: a dictionary with `'k'` (Mpc⁻¹), `'z'`, `'P_k'` (shape `(nz, nk)`, Mpc³; the CDM plus baryon spectrum, equal to `'P_cb'`), `'P_m'` (total matter, including the massive-neutrino perturbation), the transfer functions `'T_cdm'`, `'T_b'` and `'T_total'`, and `'sigma_8'` of shape `(nz,)`.
+:returns: a dictionary with `'k'` (Mpc⁻¹), `'z'`, `'P_k'` (shape `(nz, nk)`, Mpc³; the CDM plus baryon spectrum, equal to `'P_cb'`), `'P_m'` (total matter, including the massive-neutrino perturbation), the transfer functions `'T_cdm'`, `'T_b'` and `'T_total'`, `'sigma_8'` of shape `(nz,)`, and `'solver_status'`.
+
+`'solver_status'` has the values and the behaviour described for `compute_cls`: a float64 scalar, 0.0 complete, 1.0 `max_steps` reached, 2.0 step size too small, 3.0 any other solver failure; the perturbations of a solve that did not complete are NaN; a direct call raises `RuntimeError`, a call under `jax.jit`, `jax.vmap` or a derivative transform does not. `compute_pk_batched` never raises: its `'solver_status'` has shape `(B,)`.
 ```
 
 ```{py:function} gravitax.compute_cls_and_pk(bg, thermo, params, *, lmax_joint=25, solver='rodas5p', nk_joint=600, z_arr=None, kmax_pk=None, **options)
 The CMB spectra and the matter power spectrum from one shared perturbation
 solve, which costs less than two separate solves.
 
-:returns: the pair `(cls_dict, pk_dict)`, with the same contents as the return values of `compute_cls` and `compute_pk`.
+:returns: the pair `(cls_dict, pk_dict)`, with the same contents as the return values of `compute_cls` and `compute_pk`. Both dictionaries have `'solver_status'`, with the values and the behaviour described for `compute_cls`.
 ```
 
 ## GPU route
@@ -133,7 +123,7 @@ NVIDIA GPU, at a named setting (see [Settings](settings.md)). The parameters
 `params` of the four objects below are a dictionary of arrays with the keys
 `omega_b_h2`, `omega_c_h2`, `h`, `n_s`, `A_s` and `tau_reion`, or a list of such
 dictionaries, or an array of shape `(B, 6)` in that order.
-```{py:function} gravitax.gpu_spectra(params, setting='default', unlensed=False)
+```{py:function} gravitax.gpu_spectra(params, setting='default', unlensed=False, num_massive_nu=1)
 Lensed TT, EE, TE (and BB) spectra and the lensing potential spectrum for a
 batch of cosmologies at the named setting. The first call of a process builds
 the shared tables and compiles the kernel for its batch size. Later calls with a
@@ -141,10 +131,16 @@ batch size already seen reuse them.
 
 Use `setting='analysis'` for a wide prior range.
 
+With massive neutrinos, `params` (a dictionary of arrays or a list of dictionaries) also has the key `mnu`, the sum of
+the neutrino masses in eV, from 0 to 0.3 eV. The settings `'default'`, `'balanced'` and `'accurate_cmb'` take it;
+`'accurate'` and `'analysis'` do not.
+
 :param params: the cosmologies, as described above.
-:param setting: `'default'`, `'balanced'`, `'analysis'` or `'accurate_cmb'`.
+:param setting: `'default'`, `'balanced'`, `'accurate'`, `'analysis'` or `'accurate_cmb'`. `'accurate'`: lensed spectra to l = 2500. `'accurate_cmb'`: spectra to l = 5000.
 :param unlensed: if `True`, also return the unlensed spectra.
-:returns: a dictionary with `'ell'` (from 2 to the largest multipole of the setting, 2500 for `'default'`), `'tt'`, `'ee'`, `'te'`, `'bb'` and `'pp'` of shape `(B, n_ell)`, and `'setting'`. With `unlensed=True` it adds `'tt_unlensed'`, `'ee_unlensed'` and `'te_unlensed'`.
+:param device: if `True`, the spectra are returned as JAX arrays on the GPU, without a copy to the host; `'ell'`, `'setting'` and `'status'` are NumPy arrays as before (without `mnu`).
+:param num_massive_nu: with `mnu` in `params`: `1` (one massive state and two massless ones, the default) or `3` (three degenerate states). N_eff is 3.044 in total.
+:returns: a dictionary with `'ell'` (from 2 to the largest multipole of the setting, 2500 for `'default'`), `'tt'`, `'ee'`, `'te'`, `'bb'` and `'pp'` of shape `(B, n_ell)`, `'status'` (0 for every cosmology computed as requested) and `'setting'`; with `mnu`, also `'num_massive_nu'`. With `unlensed=True` it adds `'tt_unlensed'`, `'ee_unlensed'` and `'te_unlensed'`.
 ```
 
 ```{py:class} gravitax.GPUSpectra(setting='default', donor=None)
@@ -157,21 +153,22 @@ that you hold. Build it once per process and call it with batches of any size:
 :param donor: the cosmology (a dictionary with the six keys above) whose background sets the shared tables of the batch. The default is the *Planck* 2018 means.
 ```
 
-```{py:function} gravitax.gpu_derivatives(params, setting='default_derivatives', return_all=False)
+```{py:function} gravitax.gpu_derivatives(params, setting='default_derivatives', return_all=False, device=False)
 The spectra of `gpu_spectra` together with their exact derivatives, for a batch
 of cosmologies on one GPU, at a derivative setting. The first call of a process
 builds and compiles the kernels.
 
 :param params: the cosmologies, as described above.
-:param setting: `'default_derivatives'`, `'default_derivatives_b1'` or `'default_derivatives_b512'`.
+:param setting: `'default_derivatives'`, `'default_derivatives_b1'`, `'default_derivatives_b512'`, `'balanced_derivatives'` or `'balanced_derivatives_b512'`.
 :param return_all: if `True`, also return every spectrum and Jacobian array of the route under the key `'all'`.
+:param device: if `True`, the spectra and their derivatives are returned as JAX arrays on the GPU, without a copy to the host; `'ell'`, `'directions'`, `'setting'` and `'status'` are as before.
 :returns: a dictionary with `'ell'` (2 to 2500), `'tt'`, `'ee'`, `'te'`, `'bb'`, `'pp'` of shape `(B, n_ell)`; the derivatives `'d_tt'`, `'d_ee'`, `'d_te'`, `'d_pp'` and `'d_bb'` of shape `(B, 5, n_ell)`; `'directions'`, the names of the five parameters they are taken with respect to: `("omega_b_h2", "omega_c_h2", "h", "logA", "n_s")`, where `logA = ln(1e10 A_s)`; `'setting'`.
 ```
 
 ```{py:class} gravitax.GPUDerivatives(setting='default_derivatives', donor=None, kernel_device='gpu', tol_factor=None)
 The same computation as `gpu_derivatives`, with the built tables and kernels
 kept in an object. Call it with batches of any size:
-`GPUDerivatives(setting)(params, return_all=False)`.
+`GPUDerivatives(setting)(params, return_all=False, device=False)`.
 
 :param setting: one of the three derivative settings.
 :param donor: the cosmology whose background sets the shared tables. The default is the *Planck* 2018 means.
@@ -199,3 +196,52 @@ kernels. It runs at its own setting, so call it in a Python process of its own.
 The same computation as `gpu_pk_derivatives`, with the built kernels kept in an
 object. Call it with batches of any size: `GPUPkDerivatives(setting)(params)`.
 ```
+
+## Gradients with `jax.grad`
+
+GRAVITAX computes derivatives in forward mode, with `jax.jacfwd`. A bare `jax.grad` through `compute_cls` raises an
+error. To use `jax.grad`, for example in a Hamiltonian Monte Carlo sampler, wrap the function of the parameters with
+`grad_via_jacfwd` (CPU functions) or `gpu_function` (GPU functions). The wrapped function returns the same values, and
+its gradient is built from forward-mode derivatives of the Einstein-Boltzmann solution. The cost of a gradient therefore
+grows with the number of parameters that enter the Einstein-Boltzmann equations, not with the number of nuisance
+parameters of the likelihood.
+`examples/04_hmc_numpyro.py` runs NumPyro's NUTS sampler on a small CMB likelihood in this way.
+
+````{py:function} gravitax.grad_via_jacfwd(fn, batched=False, jac=None)
+Return a function with the values of `fn` whose gradient (`jax.grad`, `jax.vjp`) is computed from the Jacobian
+`jax.jacfwd(fn)`. The wrapped function works under `jax.jit` and `jax.vmap`.
+
+```python
+import jax
+import gravitax
+
+spectra = gravitax.grad_via_jacfwd(my_spectra)        # my_spectra(theta) -> spectra, differentiable with jax.jacfwd
+grad = jax.grad(lambda theta: log_likelihood(spectra(theta)))(theta)
+```
+
+:param fn: a function of one argument that `jax.jacfwd` can differentiate. Input and output are pytrees of floating-point arrays.
+:param batched: `True` when every input leaf has a leading batch axis and the samples of the batch are independent; the Jacobian is then built from one Jacobian-vector product per input component for the whole batch.
+:param jac: for a function that `jax.jacfwd` cannot trace: `jac(x)` returns the value and the Jacobian as one array of shape `(m, n)` (`(B, m, n)` when batched), with the input and output leaves flattened and concatenated in `jax.tree_util` order.
+:returns: the wrapped function. Differentiating it in forward mode, or twice, raises an error; differentiate `fn` itself for that.
+````
+
+````{py:function} gravitax.gpu_function(route, outputs)
+Return `f(theta, **fixed)`, the outputs of a GPU function as a function of the parameters in `theta`, with a gradient
+(`jax.grad`, `jax.vjp`). For `gpu_derivatives` the gradient combines the derivatives of the source functions with one
+reverse pass through the line-of-sight integral and the lensing step; for `gpu_pk_derivatives` it is computed from the
+Jacobian that the function returns. Each value and each gradient costs one call of the GPU function. `f` runs outside
+`jax.jit` and `jax.vmap`, and a `jax.vjp` pullback of `f` can be called once.
+
+```python
+import jax
+import gravitax
+
+spectra = gravitax.gpu_function(gravitax.gpu_derivatives, ("tt", "ee", "te"))
+theta = {"omega_b_h2": ob, "omega_c_h2": oc, "h": h, "A_s": a_s, "n_s": ns}     # arrays of shape (B,)
+grad = jax.grad(lambda th: log_likelihood(spectra(th, tau_reion=tau)))(theta)
+```
+
+:param route: `gpu_derivatives` or `gpu_pk_derivatives`, or an instance of their classes.
+:param outputs: the keys returned, for example `("tt", "ee", "te", "bb", "pp")` or `("pk",)`.
+:returns: `f(theta, **fixed)`. `theta` is a dictionary of arrays of shape `(B,)` for the differentiated parameters, among `omega_b_h2`, `omega_c_h2`, `h`, `A_s` and `n_s`; `fixed` holds the other inputs as arrays of shape `(B,)` (`tau_reion`, whose derivative the GPU functions do not compute). With `gpu_derivatives`, `f` also works under `jax.jit`, and the `fixed` inputs may then be arguments of the jitted function: one compilation serves all their values. A jitted function that instead closes over a `fixed` input compiles again for each new value of it, so pass such inputs as arguments. Asking for a derivative with respect to a `fixed` input, or mapping `jax.vmap` over one, raises an error. `f` returns a dictionary of arrays of shape `(B, n)`.
+````

@@ -74,7 +74,8 @@ def get_block_config(hier):
         pos += len(blk)
 
     perm = iface + internal
-    assert len(perm) == nvar and len(set(perm)) == nvar
+    if not (len(perm) == nvar and len(set(perm)) == nvar):
+        raise AssertionError
 
     inv_perm = [0] * nvar
     for i, p in enumerate(perm):

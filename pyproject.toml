@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gravitax"
-version = "1.0.2"
+version = "1.1.0"
 description = "Differentiable Einstein-Boltzmann code in JAX: lensed CMB and lensing-potential spectra and linear and nonlinear matter power spectra with exact derivatives, batched on GPUs; modified gravity through mu and Sigma."
 readme = "README.md"
 license = "MIT"
@@ -31,11 +31,13 @@ requires-python = ">=3.11"   # jax 0.10 and numpy 2.4 (the tested versions) need
 dependencies = [
     "jax>=0.10",
     "diffrax>=0.7.2",
-    "interpax>=0.3.12",
+    "interpax>=0.3.16",
     "equinox>=0.13.4",
     "lineax>=0.1.0",
     "numpy>=2.4",
     "scipy>=1.17",
+    "gradsolve>=0.6.1,<0.8",
+    "flatbuffers>=24.3.25",    # jax.export's serialization (the traced-program disk cache, gravitax/export_cache.py)
 ]
 
 [project.urls]
@@ -44,11 +46,10 @@ Repository = "https://github.com/ECLIPSE-AI4Science/gravitax"
 Documentation = "https://eclipse-ai4science.github.io/gravitax/"
 
 [project.optional-dependencies]
-# GPU route (gravitax/gpu/): the CUDA kernels live in gradsolve (PyPI). The default setting runs the C_l kernel in float32,
-# which needs gradsolve >= 0.5.0.
+# GPU route (gravitax/gpu/): the CUDA kernels live in gradsolve (PyPI), version 0.6.1 or later, below 0.8.
 gpu = [
     "jax[cuda12]>=0.10",
-    "gradsolve>=0.5.0",
+    "gradsolve>=0.6.1,<0.8",
 ]
 # Optional memory check for the Bessel-table build (gravitax/los_integration.py: guarded import, skipped if absent).
 ram-check = ["psutil>=5.9"]
@@ -74,9 +75,10 @@ include = ["gravitax*"]
 [tool.setuptools.package-data]
 # Data files read by the package itself: the preset folders under gravitax/data/ (including the l <= 5000 option,
 # gravitax/gpu/highl.py).
-# gpu_settings/: the named settings of the GPU route with their grids and profiles (gravitax/gpu_api.py).
+# gpu_settings/: the named settings of the GPU route with their grids and profiles (gravitax/gpu_api.py), and the memory
+# table of the batch-size check (gravitax/gpu/memory_guard.py).
 "gravitax.data" = ["reference_preset/*", "highl5000_preset/*", "gpu_settings/settings/*", "gpu_settings/grids/*",
-                   "gpu_settings/profiles/*"]
+                   "gpu_settings/profiles/*", "gpu_settings/memory_fit.json"]
 
 [tool.pytest.ini_options]
 # Default test run targets the solver suite.

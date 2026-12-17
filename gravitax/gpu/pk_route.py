@@ -85,29 +85,37 @@ if __name__ == "__main__":
     # comma-separated blocks, one per phase of the _p5 solve (the other warp kernels then take the first).
     # PKO_WARP_MAXRREG (default: no cap): register cap of the warp builds. PKO_P5_JIT=1 is read by pk_p5.py (the _p5 solve as one jitted call).
     _WB = [int(x) for x in (os.environ.get("PKO_WARP_BLOCK") or "").replace(" ", "").split(",") if x]
-    assert all(b >= 32 and b % 32 == 0 and b <= 1024 for b in _WB) and len(_WB) in (0, 1, 5), f"PKO_WARP_BLOCK: expected one block or five, each a multiple of 32 up to 1024: {_WB}"
+    if not (all(b >= 32 and b % 32 == 0 and b <= 1024 for b in _WB) and len(_WB) in (0, 1, 5)):
+        raise AssertionError(f"PKO_WARP_BLOCK: expected one block or five, each a multiple of 32 up to 1024: {_WB}")
     WARP_BLOCK_P5 = WARP_BLOCK if not _WB else (_WB[0] if len(_WB) == 1 else tuple(_WB))
     if _WB:
         WARP_BLOCK = _WB[0]
     WARP_MAXRREG = int(os.environ.get("PKO_WARP_MAXRREG") or 0)
     PK5_JIT_ON = lambda: os.environ.get("PKO_P5_JIT") == "1"      # (pk_p5.JIT reads the same variable)
-    assert LAYOUT in ("", "warp") and WARP_FIELD in ("", "matvec", "code") and PRECISION in ("", "float32") and LAYOUT_BMAX >= 1, (LAYOUT, WARP_FIELD, PRECISION, LAYOUT_BMAX)
-    assert LAYOUT or not WARP_FIELD, "PKO_WARP_FIELD needs PKO_LAYOUT=warp"
-    assert not (LAYOUT and PRECISION == "float32") or WARP_FIELD == "code", 'PKO_PRECISION=float32 with the warp layout needs PKO_WARP_FIELD=code (warp_field="code")'
+    if not (LAYOUT in ("", "warp") and WARP_FIELD in ("", "matvec", "code") and PRECISION in ("", "float32") and LAYOUT_BMAX >= 1):
+        raise AssertionError((LAYOUT, WARP_FIELD, PRECISION, LAYOUT_BMAX))
+    if not (LAYOUT or not WARP_FIELD):
+        raise AssertionError("PKO_WARP_FIELD needs PKO_LAYOUT=warp")
+    if not (not (LAYOUT and PRECISION == "float32") or WARP_FIELD == "code"):
+        raise AssertionError('PKO_PRECISION=float32 with the warp layout needs PKO_WARP_FIELD=code (warp_field="code")')
     PRE_REC = os.environ.get("PKO_PRE_REC", "jax")
     SPLINES = os.environ.get("PKO_SPLINES", "")
     REC_SOLVE = os.environ.get("PKO_REC_SOLVE", "")
     TRIDIAG = os.environ.get("PKO_TRIDIAG", "")        # pcr: tridiagonal solves of the spline tables by parallel cyclic reduction (E2E_TRIDIAG; default lax)
-    assert TRIDIAG in ("", "lax", "pcr"), TRIDIAG
-    assert KDEV in ("cuda", "cpu") and REC in ("recfast_he_fit", "recfast"), (KDEV, REC)
-    assert PRE_REC in ("jax", "gpu") and SPLINES in ("", "lapack", "fast") and REC_SOLVE in ("", "lu", "cramer"), (PRE_REC, SPLINES, REC_SOLVE)
+    if not (TRIDIAG in ("", "lax", "pcr")):
+        raise AssertionError(TRIDIAG)
+    if not (KDEV in ("cuda", "cpu") and REC in ("recfast_he_fit", "recfast")):
+        raise AssertionError((KDEV, REC))
+    if not (PRE_REC in ("jax", "gpu") and SPLINES in ("", "lapack", "fast") and REC_SOLVE in ("", "lu", "cramer")):
+        raise AssertionError((PRE_REC, SPLINES, REC_SOLVE))
     if SPLINES:                                   # e2e_kernel reads these at import
         os.environ["E2E_SPLINES"] = SPLINES
     if REC_SOLVE:
         os.environ["E2E_REC_SOLVE"] = REC_SOLVE
     if TRIDIAG:
         os.environ["E2E_TRIDIAG"] = TRIDIAG
-    assert not os.environ.get("PK_TOL_FACTOR"), "PK_TOL_FACTOR must be unset: it would scale the P(k) tolerances inside pk_d1_problem"
+    if not (not os.environ.get("PK_TOL_FACTOR")):
+        raise AssertionError("PK_TOL_FACTOR must be unset: it would scale the P(k) tolerances inside pk_d1_problem")
     os.makedirs(OUT, exist_ok=True)
     K = np.geomspace(1e-4, 1.0, 400)
     KB = [(1e-4, 0.01), (0.01, 0.02), (0.02, 0.1), (0.1, 0.45), (0.45, 1.0)]
@@ -143,7 +151,8 @@ if __name__ == "__main__":
             E.BASE[alias] = float(fixed[key])
     if REC == "recfast_he_fit":
         E.BASE["recombination"] = "recfast_he_fit"      # the refitted recombination model
-    assert float(E.BASE.get("mnu", 0.0)) == 0.0, "This configuration is not available in this release."
+    if not (float(E.BASE.get("mnu", 0.0)) == 0.0):
+        raise NotImplementedError("This configuration is not available in this release.")
     from gravitax.gpu import pk_d1_problem as PK
     from gravitax.gpu import pk_speed as PS  # variants of the default route
     from gravitax import kernel_spec as KS
@@ -153,19 +162,26 @@ if __name__ == "__main__":
     PRESET_DIR = os.path.join(ROOT, "gravitax", "data", "reference_preset")
     preset = json.load(open(os.path.join(PRESET_DIR, "preset.json")))
     FACTOR_ANALYSIS = float(preset["tolerance_factor"])
-    assert FACTOR_ANALYSIS == 0.1, FACTOR_ANALYSIS
+    if not (FACTOR_ANALYSIS == 0.1):
+        raise AssertionError(FACTOR_ANALYSIS)
     if os.environ.get("PRESET_TOL_FACTOR"):
-        assert float(os.environ["PRESET_TOL_FACTOR"]) == FACTOR_ANALYSIS, "the tolerance factor must equal the tolerance_factor of preset.json"
-    assert os.environ.get("PRESET_GPU_FMA", "1") == "1"
-    assert preset["pk_kernel"]["rhs"].startswith("kernel_spec.rhs_flat_pk (photons 12, massless nu 50, NVAR 79)")
-    assert int(KS.NVAR_PK) == 79 and int(KS.PK_LMAXNR) == 50 and int(KS.LMAX) == 12
+        if not (float(os.environ["PRESET_TOL_FACTOR"]) == FACTOR_ANALYSIS):
+            raise AssertionError("the tolerance factor must equal the tolerance_factor of preset.json")
+    if not (os.environ.get("PRESET_GPU_FMA", "1") == "1"):
+        raise AssertionError
+    if not (preset["pk_kernel"]["rhs"].startswith("kernel_spec.rhs_flat_pk (photons 12, massless nu 50, NVAR 79)")):
+        raise AssertionError
+    if not (int(KS.NVAR_PK) == 79 and int(KS.PK_LMAXNR) == 50 and int(KS.LMAX) == 12):
+        raise AssertionError
     NV, NSAVE = int(KS.NVAR_PK), int(PK.NSAVE)
     KN = np.asarray(PK.K_NODES_NP)
     SPEC_FULL = KS.PK_PANELS
     SPEC_K5 = (tuple(SPEC_FULL[0][:-1]), tuple(SPEC_FULL[1][:-1]))
-    assert float(SPEC_K5[0][-1]) == 5.0 and float(SPEC_K5[0][-2]) < K[-1] < float(SPEC_K5[0][-1])
+    if not (float(SPEC_K5[0][-1]) == 5.0 and float(SPEC_K5[0][-2]) < K[-1] < float(SPEC_K5[0][-1])):
+        raise AssertionError
     NK_K5 = int(_cheb_panel_nodes(SPEC_K5).size)
-    assert np.array_equal(_cheb_panel_nodes(SPEC_K5), KN[:NK_K5]), "the k <= 5 panels must be the first nodes of the full set"
+    if not (np.array_equal(_cheb_panel_nodes(SPEC_K5), KN[:NK_K5])):
+        raise AssertionError("the k <= 5 panels must be the first nodes of the full set")
     ARMS = {"analysis": (FACTOR_ANALYSIS, PK.N_K, SPEC_FULL), "fast": (1.0, PK.N_K, SPEC_FULL),
             "analysis_k5": (FACTOR_ANALYSIS, NK_K5, SPEC_K5), "fast_k5": (1.0, NK_K5, SPEC_K5)}
     # Looser-tolerance configurations: the k <= 5 node set with the P(k) kernel tolerances (rtol and atol) scaled by 3, 10, 30 or 100.
@@ -192,17 +208,20 @@ if __name__ == "__main__":
             return None
         base, loose, s_lo, s_hi, s_vlo, k5, counts, edge, hg, hp, hn = m.groups()
         fac = FACTOR_ANALYSIS if base == "analysis" else (1.0 if base == "fast" else (float(loose) if loose else None))
-        assert not (k5 and counts), f"{name}: _k5 and _n<counts> cannot be combined"
+        if not (not (k5 and counts)):
+            raise AssertionError(f"{name}: _k5 and _n<counts> cannot be combined")
         if counts:
             cn = tuple(int(x) for x in counts.split("-"))
-            assert 4 <= len(cn) <= 5 and min(cn) >= 4, f"{name}: four or five panel node counts, each at least 4"
+            if not (4 <= len(cn) <= 5 and min(cn) >= 4):
+                raise AssertionError(f"{name}: four or five panel node counts, each at least 4")
             el = tuple(float(e) for e in edge.split("+")) if edge else (float(SPEC_FULL[0][len(cn)]),)   # replaces the last len(el) edges
             edges = tuple(float(e) for e in SPEC_FULL[0][:len(cn) + 1 - len(el)]) + el
-            assert len(edges) == len(cn) + 1 and all(a < b for a, b in zip(edges[:-1], edges[1:])) and edges[-1] >= float(K[-1]), \
-                f"{name}: panel edges {edges}"
+            if not (len(edges) == len(cn) + 1 and all(a < b for a, b in zip(edges[:-1], edges[1:])) and edges[-1] >= float(K[-1])):
+                raise AssertionError(f"{name}: panel edges {edges}")
             spec = (edges, cn)
         else:
-            assert not edge, name
+            if not (not edge):
+                raise AssertionError(name)
             spec = SPEC_K5 if k5 else SPEC_FULL
         if s_lo:       # split<lo>_<hi>[v<vlo>] on any node set: tolerance factor lo below K_SPLIT, hi above, vlo below k 3e-3 (as the table's split entries)
             kn = np.asarray(_cheb_panel_nodes(spec))
@@ -226,7 +245,8 @@ if __name__ == "__main__":
             _hh = tuple(int(x) for x in _mh.groups()[1:])
             return ARMS[_mh.group(1)], (None if _hh == HIER_DEFAULT else _hh)
         _pa = _parse_arm(base)
-        assert _pa is not None, f"unknown configuration {base!r}"
+        if not (_pa is not None):
+            raise AssertionError(f"unknown configuration {base!r}")
         return (_pa[0], int(_cheb_panel_nodes(_pa[1]).size), _pa[1]), _pa[2]
 
 
@@ -238,9 +258,11 @@ if __name__ == "__main__":
             ARMS[_a], ARM_HIER[_a] = _resolve_arm(_base)
     NODES = {a: np.asarray(_cheb_panel_nodes(ARMS[a][2])) for a in ARMS}
     PREFIX = {a: bool(NODES[a].size <= KN.size and np.array_equal(NODES[a], KN[:NODES[a].size])) for a in ARMS}
-    assert all(NODES[a].size == ARMS[a][1] for a in ARMS)
+    if not (all(NODES[a].size == ARMS[a][1] for a in ARMS)):
+        raise AssertionError
     ROW0 = int(np.argmin(np.abs(PK.Z_SAVE - 0.0)))
-    assert PK.Z_SAVE[ROW0] == 0.0 and ROW0 == NSAVE - 1
+    if not (PK.Z_SAVE[ROW0] == 0.0 and ROW0 == NSAVE - 1):
+        raise AssertionError
 
     # ---- kernel build: the P(k) build options (no tangents), the live mask and the safeguard statistics
     thr = dict(cpu_threads=True) if KDEV == "cpu" and os.environ.get("GRADSOLVE_CPU_THREADS") else {}
@@ -266,7 +288,8 @@ if __name__ == "__main__":
     # PKO_HIER_RESIDUAL: the residual_check of the builds with another hierarchy (the default kernel keeps BUILD_KW's). Unset: the
     # default's, except for a hierarchy larger than the default's in any multipole (e.g. 12_12_100), which uses 'normwise_cheap'.
     HIER_RES = os.environ.get("PKO_HIER_RESIDUAL") or None
-    assert HIER_RES in (None, "componentwise", "normwise", "normwise_cheap"), HIER_RES
+    if not (HIER_RES in (None, "componentwise", "normwise", "normwise_cheap")):
+        raise AssertionError(HIER_RES)
     HIER_RES_USED = {}
     for _h in sorted({ARM_HIER.get(a) for a in ARMS_RUN} - {None}):
         HV[_h] = PS.hier_variant(*_h)
@@ -293,7 +316,8 @@ if __name__ == "__main__":
     if any("p5" in ARM_OPT[_a] for _a in ARMS_RUN):
         for _a in ARMS_RUN:
             if "p5" in ARM_OPT[_a]:
-                assert "ns" in ARM_OPT[_a] and ARM_HIER.get(_a) is None, f"{_a}: _p5 requires _ns and the default hierarchy (no _h suffix)"
+                if not ("ns" in ARM_OPT[_a] and ARM_HIER.get(_a) is None):
+                    raise AssertionError(f"{_a}: _p5 requires _ns and the default hierarchy (no _h suffix)")
         from gravitax.gpu import pk_p5 as PK5  # imported only for _p5 configurations
         P5_LIST, P5_BUILD_S = PK5.build_phases(BUILD_KW, log=lambda s: print("GXPK", s, flush=True))
         if LAYOUT:       # warp builds of the five phases (PKO_LAYOUT=warp [, PKO_WARP_FIELD]; float32 through BUILD_KW), used at B <= PKO_LAYOUT_BMAX with block WARP_BLOCK
@@ -338,8 +362,10 @@ if __name__ == "__main__":
         rt, at = rt0 * fac, at0 * fac
         t0n = np.maximum(np.maximum(np.minimum(0.001 / NODES[arm], 0.1), 1e-5), float(PK.T0_FLOOR))
         if PREFIX[arm]:                                       # the table's configurations: the same numbers as the first nk of the 106
-            assert np.array_equal(rt, np.asarray(PK.RTOL)[:nk] * fac) and np.array_equal(at, np.asarray(PK.ATOL)[:nk] * fac), arm
-            assert np.array_equal(t0n, PK.T0_NP[:nk]), arm
+            if not (np.array_equal(rt, np.asarray(PK.RTOL)[:nk] * fac) and np.array_equal(at, np.asarray(PK.ATOL)[:nk] * fac)):
+                raise AssertionError(arm)
+            if not (np.array_equal(t0n, PK.T0_NP[:nk])):
+                raise AssertionError(arm)
         TOL[arm] = (jax.device_put(jnp.asarray(rt), KDEV_JAX), jax.device_put(jnp.asarray(at), KDEV_JAX), rt, at)
         T0S[arm] = jax.device_put(jnp.asarray(t0n), KDEV_JAX)
         if "p5" in ARM_OPT.get(arm, ()):
@@ -421,7 +447,8 @@ if __name__ == "__main__":
     # PKO_PRE_DEVICE: 'card' (default) or 'cpu' = the pre stage (thermodynamics and tables, one jit(vmap)) on the host CPU; its outputs
     # are then moved to the kernel's device.
     PRE_DEV = os.environ.get("PKO_PRE_DEVICE", "card")
-    assert PRE_DEV in ("card", "cpu"), PRE_DEV
+    if not (PRE_DEV in ("card", "cpu")):
+        raise AssertionError(PRE_DEV)
     # PKO_PRE_REC=gpu with PKO_PRE_DEVICE=cpu: the whole pre on the host CPU with the CPU build of the recombination kernel
     # (GRADSOLVE_CPU_THREADS=<n> spreads the cosmologies over n host threads) in place of the JAX recombination scan; its outputs are
     # then moved to the kernel's device, as for PKO_PRE_DEVICE=cpu.
@@ -432,13 +459,16 @@ if __name__ == "__main__":
     # PKO_REC_DEVICE=cpu: with PKO_PRE_REC=gpu and the pre on the card, only the recombination kernel runs on the host
     # (pk_speed.make_pre_rec(..., rec_device='cpu'); GRADSOLVE_CPU_THREADS threads); the rest of the pre stays on the card.
     REC_DEVICE = os.environ.get("PKO_REC_DEVICE") or None
-    assert REC_DEVICE in (None, "cpu"), REC_DEVICE
-    assert REC_DEVICE is None or (PRE_REC == "gpu" and PRE_DEV == "card"), "PKO_REC_DEVICE=cpu requires PKO_PRE_REC=gpu and PKO_PRE_DEVICE=card"
+    if not (REC_DEVICE in (None, "cpu")):
+        raise AssertionError(REC_DEVICE)
+    if not (REC_DEVICE is None or (PRE_REC == "gpu" and PRE_DEV == "card")):
+        raise AssertionError("PKO_REC_DEVICE=cpu requires PKO_PRE_REC=gpu and PKO_PRE_DEVICE=card")
     # PKO_REION_ROOT: root finder of the reionisation redshift, thermodynamics._REION_ROOT: 'bisect' (default; sequential bisections)
     # or 'grid_newton' (a vectorised bracket followed by Newton steps).
     if os.environ.get("PKO_REION_ROOT"):
         from gravitax import thermodynamics as _TH
-        assert os.environ["PKO_REION_ROOT"] in ("bisect", "grid_newton"), os.environ["PKO_REION_ROOT"]
+        if not (os.environ["PKO_REION_ROOT"] in ("bisect", "grid_newton")):
+            raise AssertionError(os.environ["PKO_REION_ROOT"])
         _TH._REION_ROOT = os.environ["PKO_REION_ROOT"]
     REC_RTOL_X = float(os.environ.get("PKO_REC_RTOL") or E.REC_RTOL)
     REC_ATOL_X = float(os.environ.get("PKO_REC_ATOL") or E.REC_ATOL)
@@ -563,16 +593,19 @@ if __name__ == "__main__":
             a = dict(finite=bool(np.all(np.isfinite(pk0))), pk_dtype=str(pk0.dtype), wall_untimed_incl_compile_s=time.perf_counter() - t,
                      status_nonzero=int(np.sum(to_host(status) != 0)), accepted_max=int(np.max(to_host(n_acc))),
                      rejected_max=int(np.max(to_host(n_rej))), tau_tab0=float(to_host(pr["tau_tab0"])[0]))
-            assert a["tau_tab0"] <= float(PK.T0_FLOOR), "start-time check failed"
+            if not (a["tau_tab0"] <= float(PK.T0_FLOOR)):
+                raise AssertionError("start-time check failed")
             if "p5" in ARM_OPT[arm]:
                 a["tau0"] = float(to_host(pr["t_save"])[0, -1])
-                assert a["tau0"] < PK5.TAU0_HI, "tau0 outside the supported range"
+                if not (a["tau0"] < PK5.TAU0_HI):
+                    raise AssertionError("tau0 outside the supported range")
                 a["p5_phase_steps"] = P5S[arm].steps_summary()
             if ref is None:
                 a["note"] = f"massless reference file not found in {REFS}; spectrum saved, not compared"
             else:
                 z, path = ref
-                assert np.allclose(np.asarray(z["k"]), K), "the k grid of the reference file differs from the output k grid"
+                if not (np.allclose(np.asarray(z["k"]), K)):
+                    raise AssertionError("the k grid of the reference file differs from the output k grid")
                 e = np.abs(pk0 / np.asarray(z["pk_cb_z0"]) - 1)
                 a.update(ref_file=path, ref_md5=md5(path), bands_pct_rms_max=kbands(K, e), max_rel_all_k=float(np.max(e)))
             full = arm.replace("_k5", "")
@@ -595,10 +628,12 @@ if __name__ == "__main__":
         out, r = [], 0
         while f"plan_B{B}_rep{r}" in P:
             lo, hi = (int(x) for x in P[f"plan_B{B}_rep{r}"])
-            assert hi - lo == B
+            if not (hi - lo == B):
+                raise AssertionError
             out.append((r, lo, hi))
             r += 1
-        assert out, f"no plan for B={B}"
+        if not (out):
+            raise AssertionError(f"no plan for B={B}")
         return out
 
 
@@ -627,7 +662,8 @@ if __name__ == "__main__":
                         wall = t_after - t0
                         arr, st, na = to_host(pk), to_host(status), to_host(n_acc)
                         if "p5" in ARM_OPT[arm]:
-                            assert float(np.max(to_host(pr["t_save"])[:, -1])) < PK5.TAU0_HI, "tau0 outside the supported range"
+                            if not (float(np.max(to_host(pr["t_save"])[:, -1])) < PK5.TAU0_HI):
+                                raise AssertionError("tau0 outside the supported range")
                         r = dict(rep=rep, rows=[lo, hi], wall_s=wall, per_cosmology_s=wall / B, cold=(rep == 0),
                                  finite=bool(np.all(np.isfinite(arr))), dtype=str(arr.dtype), status_nonzero=int(np.sum(st != 0)),
                                  accepted_median=float(np.median(na)), accepted_max=int(np.max(na)),

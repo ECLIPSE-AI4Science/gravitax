@@ -182,6 +182,17 @@ def _pattern(S, t_save, t0, t1, live, status, f32=False):
 
 
 @partial(jax.jit, static_argnames="f32")
+def _pattern_rows(S, t_save, t0, t1, live, status, f32=False):
+    """_pattern's three checks per mode: (n,) True where the mode's saves, status or finiteness disagree with its window
+    (the sums over modes are _pattern's counts, up to modes failing more than one check)."""
+    exp = _expected_nan(t_save, t0, t1, live, f32)
+    nan = jnp.any(jnp.isnan(S), axis=-1)
+    want = jnp.where(jnp.any(exp, axis=1), 4, 0)
+    inside = (~exp)[..., None] & ~jnp.isfinite(S)
+    return jnp.any(nan != exp, axis=1) | (status != want) | jnp.any(inside, axis=(1, 2))
+
+
+@partial(jax.jit, static_argnames="f32")
 def _pattern_tan(dS, t_save, t0, t1, live, tst, f32=False):
     """Window-consistency counts of the tangents of one launch.
     f32: the launch's primal was built with precision='float32' (opt-in E2E_MNU_TAN_PRIMAL_*): the window as that kernel sees
@@ -280,7 +291,8 @@ class TwoLaunch:
             raise ValueError("This configuration is not available in this release.")
         self.k = np.asarray(k_nodes, dtype=np.float64)
         self.nu_ur = self.opts.get("nu_ur") == "ufa"   # launch 2's massless neutrinos are the UFA fluid (opt-in; absent = the default layout)
-        assert not self.nu_ur or lane == "cl", "This configuration is not available in this release."
+        if not (not self.nu_ur or lane == "cl"):
+            raise NotImplementedError("This configuration is not available in this release.")
         self.n_k = int(self.k.size)
         self.device, self.split_only = device, bool(split_only)
         self.max_steps, self.block = int(max_steps), int(block)
@@ -293,18 +305,22 @@ class TwoLaunch:
             bkw["tangents"] = self.nt
         self.safeguard_stats = bool(safeguard_stats)
         if self.safeguard_stats:              # forward builds only: the engine's build option safeguard_stats; run() then appends counts (n, 9) and t_first (n,) after S
-            assert not self.nt and not record, "safeguard_stats: forward builds"
+            if not (not self.nt and not record):
+                raise AssertionError("safeguard_stats: forward builds")
             bkw["safeguard_stats"] = True
         self.record = bool(record)
         if self.record:                       # gradsolve's record mode: tangent builds only, caller's order
-            assert self.nt, "record=True needs tangents"
+            if not (self.nt):
+                raise AssertionError("record=True needs tangents")
             bkw["record"] = True
         self.tuned = bool(forward_tuning) and lane == "cl" and not self.nt
-        assert (block2 is None and maxrreg_l1 is None) or self.nt, "block2 and maxrreg_l1 are options of the tangent builds"
+        if not ((block2 is None and maxrreg_l1 is None) or self.nt):
+            raise AssertionError("block2 and maxrreg_l1 are options of the tangent builds")
         self.block2 = FORWARD_L2_BLOCK if self.tuned else (None if block2 is None else int(block2))   # None: self.block
         self.maxrreg_l1 = None if maxrreg_l1 is None else int(maxrreg_l1)
         self.l1_build = dict(l1_build or {})
-        assert forward_maxrreg is None or (self.tuned and int(forward_maxrreg) >= 0), "forward_maxrreg: forward tuned C_l builds only, >= 0"
+        if not (forward_maxrreg is None or (self.tuned and int(forward_maxrreg) >= 0)):
+            raise AssertionError("forward_maxrreg: forward tuned C_l builds only, >= 0")
         self.forward_maxrreg = None if forward_maxrreg is None else int(forward_maxrreg)
         if self.tuned and self.forward_maxrreg is not None:
             fwd = {} if self.forward_maxrreg == 0 else dict(maxrregcount=self.forward_maxrreg)
@@ -319,8 +335,8 @@ class TwoLaunch:
         # None (default): the default launches, nothing below runs.
         self.l0, self.h0 = None, None
         if l0 is not None:
-            assert lane == "cl" and not self.split_only and not self.record and not self.safeguard_stats, \
-                "This configuration is not available in this release."
+            if not (lane == "cl" and not self.split_only and not self.record and not self.safeguard_stats):
+                raise NotImplementedError("This configuration is not available in this release.")
             try:
                 from gravitax import mnu_tca_l0 as L0
             except ImportError as _e:
@@ -344,7 +360,8 @@ class TwoLaunch:
         self.sw = switch_set(self.k, self.opts)
         self.h2 = None
         if self.sw.size:
-            assert not (self.split_only and self.l2_build), "l2_build needs launch 2's own build (not split_only)"
+            if not (not (self.split_only and self.l2_build)):
+                raise AssertionError("l2_build needs launch 2's own build (not split_only)")
             ur = self.nu_ur and not self.split_only      # opt-in massless-neutrino fluid in launch 2: passed only then (the default calls are unchanged)
             self.h2 = self.h1 if self.split_only else build_layout(lane, nq, lm, self.opts["fluid"], device=device, lmaxnr=lnr,
                                                                    **dict(bkw, **self.l2_build, **(dict(nr_fluid=True) if ur else {})))
@@ -363,15 +380,20 @@ class TwoLaunch:
         # jit_run (opt-in, MNU_KERNEL_JIT_RUN=1): forward run() calls ONE jax.jit of _run (every glue
         # op, the kernel calls and the projections in one XLA program), one executable per (rsa_on, blocks). False = eager _run.
         self.jit_run, self._jit_runs = False, {}
-        assert rsa_switch is None or rsa, "rsa_switch needs rsa=True"
+        if not (rsa_switch is None or rsa):
+            raise AssertionError("rsa_switch needs rsa=True")
         self.rsa_switch = dict(rsa_switch or {})
-        assert set(self.rsa_switch) <= {"x", "t_min", "k_min"}, f"rsa_switch keys: x, t_min, k_min; got {sorted(self.rsa_switch)}"
+        if not (set(self.rsa_switch) <= {"x", "t_min", "k_min"}):
+            raise AssertionError(f"rsa_switch keys: x, t_min, k_min; got {sorted(self.rsa_switch)}")
         if rsa and self.h2 is not None:
-            assert not self.split_only and not self.record, "This configuration is not available in this release."
-            assert not self.nt or bkw.get("layout", "thread") == "thread", "This configuration is not available in this release."
+            if not (not self.split_only and not self.record):
+                raise NotImplementedError("This configuration is not available in this release.")
+            if not (not self.nt or bkw.get("layout", "thread") == "thread"):
+                raise NotImplementedError("This configuration is not available in this release.")
             from gravitax import rsa_mnu as RM
             self.rsa_ns = RM.make_rsa_mnu(lane, nq, lm, self.opts["fluid"], lmaxnr=lnr, nr_fluid=self.opts.get("nu_ur") == "ufa")
-            assert int(self.rsa_ns.nvar2) == self.nvar2, (self.rsa_ns.nvar2, self.nvar2)
+            if not (int(self.rsa_ns.nvar2) == self.nvar2):
+                raise AssertionError((self.rsa_ns.nvar2, self.nvar2))
             kw3 = {k: bkw[k] for k in ("residual_check", "cpu_threads") if k in bkw}
             if self.nt:      # tangent builds: launch 3 carries the same directions and the tangent options shared by both launches
                 kw3.update({k: bkw[k] for k in ("tangents", "tan_check", "fuse_start") if k in bkw})
@@ -490,7 +512,8 @@ class TwoLaunch:
         group = jnp.repeat(jnp.arange(B, dtype=jnp.int32), nk)
         NT = self.nt
         if NT:
-            assert tan is not None, "a tangent build needs tan=..."
+            if not (tan is not None):
+                raise AssertionError("a tangent build needs tan=...")
             bad = sorted(k for k in tan if k.startswith("tan_start") and k != "tan_start1")
             if bad:   # late starts are for LAUNCH 1 only: launch 2 starts each column from launch 1's dyf incl. the switch-time term
                 raise ValueError(f"TwoLaunch: tangent start times are accepted for launch 1 only (tan_start1); refused {bad}")
@@ -552,7 +575,8 @@ class TwoLaunch:
             yf1 = yf1.astype(f64)
         out = dict(t1=t1, y1=yf1.T.reshape(B, nk, -1), status1=st1.reshape(B, nk), n_acc1=na1.reshape(B, nk),
                    n_rej1=nr1.reshape(B, nk), status2=None, n_acc2=None, n_rej2=None, y2=None,
-                   pattern=dict(launch1=pat1))
+                   pattern=dict(launch1=pat1),
+                   bad1=_pattern_rows(S1, rep(ts), t0.reshape(n), t1.reshape(n), rep(live), st1, f32=_is_f32(self.h1)).reshape(B, nk))
         if stats1 is not None:
             out["stats1"] = stats1
         S1 = S1.reshape(B, nk, NS, -1)
@@ -617,6 +641,7 @@ class TwoLaunch:
             out["stats2"] = dict(counts=o2[5], t_first=o2[6])
         rep2 = lambda x: jnp.repeat(x, nsw, axis=0)          # noqa: E731
         out["pattern"]["launch2"] = _pattern(S2, rep2(ts), t1s.reshape(n2), t_stop2.reshape(n2), rep2(live), st2, f32=_is_f32(self.h2))
+        out["bad2"] = _pattern_rows(S2, rep2(ts), t1s.reshape(n2), t_stop2.reshape(n2), rep2(live), st2, f32=_is_f32(self.h2)).reshape(B, nsw)
         out.update(status2=st2.reshape(B, nsw), n_acc2=na2.reshape(B, nsw), n_rej2=nr2.reshape(B, nsw),
                    y2=yf2.T.reshape(B, nsw, -1), y20=y20)
         S2 = S2.reshape(B, nsw, NS, -1)
@@ -638,6 +663,7 @@ class TwoLaunch:
             o3 = self._launch(self.h3, in3)
             yf3, na3, nr3, st3, S3 = o3[:5]
             out["pattern"]["launch3"] = _pattern(S3, rep2(ts), t_stop2.reshape(n2), t_end2.reshape(n2), rep2(live), st3, f32=_is_f32(self.h3))
+            out["bad3"] = _pattern_rows(S3, rep2(ts), t_stop2.reshape(n2), t_end2.reshape(n2), rep2(live), st3, f32=_is_f32(self.h3)).reshape(B, nsw)
             out.update(t2=t_stop2, status3=st3.reshape(B, nsw), n_acc3=na3.reshape(B, nsw), n_rej3=nr3.reshape(B, nsw),
                        y3=yf3.T.reshape(B, nsw, -1))
             S3 = S3.reshape(B, nsw, NS, -1)
@@ -781,7 +807,8 @@ class OneLaunchTan:
         return out
 
     def run(self, inp, tan=None):
-        assert tan is not None, "the tangent one launch needs tan=..."
+        if not (tan is not None):
+            raise AssertionError("the tangent one launch needs tan=...")
         bad = sorted(k for k in tan if k.startswith("tan_start"))
         if bad:
             raise ValueError("This configuration is not available in this release.")

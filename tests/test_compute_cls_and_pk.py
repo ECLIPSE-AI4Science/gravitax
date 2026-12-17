@@ -1,5 +1,5 @@
-"""Tests for compute_cls_and_pk: parity of P(k) with compute_pk, finiteness, derivatives
-derivatives and argument validation.
+"""Tests for compute_cls_and_pk: its outputs are compute_cls's and compute_pk's, finiteness, derivatives and argument
+validation.
 
 Uses the ``fiducial_params`` fixture from conftest.py
 (tests/conftest.py).
@@ -19,28 +19,13 @@ def _planck18_setup(fiducial_params):
 
 
 def test_compute_cls_and_pk_matched_knobs_pk_parity(fiducial_params):
-    """P(k) at matched knobs agrees with standalone compute_pk to rtol=2e-3.
-
-    compute_pk is called with drop_polarization=False so both use the full NVAR=80
-    hierarchy.
-    """
+    """P(k) and sigma_8 are compute_pk's at the same solver and wavenumbers (Kvaerno5)."""
     from gravitax import compute_cls_and_pk
 
     params, bkg, thermo_hist = _planck18_setup(fiducial_params)
-    # ell_max is irrelevant to P(k) parity; shrink the C_ℓ grid.
     params = {**params, 'ell_max': 300}
-
-    # Small grid: the parity claim doesn't depend on
-    # the C_ℓ grid. nk_test=30 over [1e-4, 10] log-spaced gives ~22
-    # modes at k<=0.5, above the joint pipeline's 16-mode C_ell coverage minimum.
     nk_test = 30
-
-    # Standalone P(k) at MATCHED grid AND matched hierarchy (drop_polarization=False
-    # => full NVAR=80, same as the joint) so the comparison isolates tau_start.
-    pk_solo = compute_pk(bkg, thermo_hist, params, kmax=10.0, nk=nk_test,
-                         lmax_pk=25, solver='kvaerno5', drop_polarization=False)
-
-    # Joint at MATCHING knobs (same nk + k range + solver).
+    pk_solo = compute_pk(bkg, thermo_hist, params, z_arr=[0.0], k_arr=np.logspace(-4, 1, nk_test), solver='kvaerno5')
     cls_joint, pk_joint = compute_cls_and_pk(
         bkg, thermo_hist, params,
         lmax_joint=25,
@@ -49,14 +34,8 @@ def test_compute_cls_and_pk_matched_knobs_pk_parity(fiducial_params):
         N_k_fine=200, N_tau=200, bessel_dx=0.1,  # minimal grid
     )
 
-    np.testing.assert_allclose(np.asarray(pk_joint['P_k']),
-                               np.asarray(pk_solo['P_k']),
-                               rtol=2e-3, atol=0.0,
-                               err_msg="joint P(k) differs from standalone P(k)")
-    np.testing.assert_allclose(np.asarray(pk_joint['sigma_8']),
-                               np.asarray(pk_solo['sigma_8']),
-                               rtol=2e-3, atol=0.0,
-                               err_msg="joint sigma_8 differs from standalone sigma_8")
+    np.testing.assert_array_equal(np.asarray(pk_joint['P_k']), np.asarray(pk_solo['P_k']))
+    np.testing.assert_array_equal(np.asarray(pk_joint['sigma_8']), np.asarray(pk_solo['sigma_8']))
 
 
 def test_compute_cls_and_pk_all_outputs_finite(fiducial_params):
@@ -137,9 +116,7 @@ def test_compute_cls_and_pk_derivative_amplitude_finite(fiducial_params):
 def test_compute_cls_and_pk_derivative_cosmology_matches_fd(fiducial_params):
     """The derivative of sigma_8 with respect to omega_c_h2 matches central finite-difference.
 
-    The P(k) save time tau_pk is scattered TRACED into the solver's saveat (joint.py),
-    so the ODE solver captures the d(tau0)/d(param) structure-growth term, as in
-    standalone compute_pk.
+    P(k) is compute_pk's, whose save time carries the d(tau0)/d(param) structure-growth term.
     """
     import jax
     from gravitax import compute_cls_and_pk
@@ -216,12 +193,28 @@ def test_compute_cls_and_pk_rejects_unsupported_solver(fiducial_params):
 
 
 def test_compute_cls_and_pk_nan_guard_raises_on_tiny_max_steps(fiducial_params):
-    """A small max_steps raises a ValueError."""
+    """A small max_steps raises (the solver's step-cap error, or the output check)."""
     from gravitax import compute_cls_and_pk
     params, bkg, thermo_hist = _planck18_setup(fiducial_params)
     params = {**params, 'ell_max': 300}
-    with pytest.raises(ValueError, match="invalid"):
+    with pytest.raises((ValueError, RuntimeError), match="invalid|max_steps|step size"):
         compute_cls_and_pk(
             bkg, thermo_hist, params, lmax_joint=25,
             nk_joint=30, k_min_joint=1e-4, kmax_joint=10.0, solver='kvaerno5',
             N_k_fine=200, N_tau=200, bessel_dx=0.1, max_steps=2000)
+
+
+def test_compute_cls_and_pk_equals_the_two_functions(fiducial_params):
+    """The C_ell are compute_cls's and P(k) is compute_pk's, bit for bit, at the same options."""
+    from gravitax import compute_cls_and_pk
+    params, bkg, th = _planck18_setup(fiducial_params)
+    params = {**params, 'ell_max': 300}
+    cls_j, pk_j = compute_cls_and_pk(bkg, th, params, nk_joint=30, k_min_joint=1e-4, kmax_joint=10.0,
+                                     N_k_fine=200, N_tau=200)
+    cls_s = compute_cls(bkg, th, params, N_k_fine=200, N_tau=200, lens_method='limber_hybrid', bessel_dx=0.1,
+                        solver='rodas5p')
+    pk_s = compute_pk(bkg, th, params, z_arr=[0.0], k_arr=np.logspace(-4, 1, 30), solver='rodas5p')
+    for key in ('Dl_TT', 'Dl_EE', 'Dl_TE', 'Dl_pp'):
+        np.testing.assert_array_equal(np.asarray(cls_j[key]), np.asarray(cls_s[key]))
+    for key in ('P_k', 'sigma_8'):
+        np.testing.assert_array_equal(np.asarray(pk_j[key]), np.asarray(pk_s[key]))

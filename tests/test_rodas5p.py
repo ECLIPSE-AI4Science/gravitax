@@ -1,6 +1,6 @@
 """Tests for the Rodas5P solvers (gravitax/rodas5p.py).
 
-1. The step equals gradsolve's, bitwise, when gradsolve is importable.
+1. (removed: the step is gradsolve's own module now.)
 2. The one-call step (y_next, y_err, dense bundle) equals gradsolve's two calls, bitwise; the hooks: the coloured
    Jacobian equals the dense Jacobian, a supplied jnp.linalg.solve factory gives the default step to round-off, the fp32
    factor/solve stays within float32 accuracy and is differentiable.
@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from gravitax import _gradsolve_rodas5p_step as V
+from gradsolve.solvers import rodas5p_step as V
 from gravitax.rodas5p import (Rodas5P, Rodas5PBatched, Rodas5PHermite, coloured_jacobian,
                                rodas5p_step_with_dense, solve_w_fp32)
 
@@ -55,33 +55,6 @@ def _solve(solver, f, y0, t1, rtol=1e-8, atol=1e-10, ts=None, args=None):
     return diffrax.diffeqsolve(diffrax.ODETerm(f), solver, t0=0.0, t1=t1, dt0=1e-4, y0=y0,
                                saveat=saveat, stepsize_controller=ctrl, args=args,
                                max_steps=100000, adjoint=diffrax.DirectAdjoint())
-
-
-def test_vendored_step_is_gradsolve_bitwise():
-    gs = pytest.importorskip("gradsolve.solvers.rodas5p_step")
-    for name in ("RODAS5P_ALPHA", "RODAS5P_GAMMA", "RODAS5P_M", "RODAS5P_MHAT", "RODAS5P_HD",
-                 "RODAS5P_C", "RODAS5P_D"):
-        np.testing.assert_array_equal(getattr(V, name), getattr(gs, name), err_msg=name)
-    y = jnp.array([0.3, -0.7, 1.1]); t, dt = 0.2, 0.05
-    a, b = V.rodas5p_trial_step(_rhs, t, y, dt, 0.5), gs.rodas5p_trial_step(_rhs, t, y, dt, 0.5)
-    np.testing.assert_array_equal(a.y_next, b.y_next)
-    np.testing.assert_array_equal(a.y_err, b.y_err)
-    ya, ca = V.rodas5p_stages_and_dense(_rhs, t, y, dt, 0.5)
-    yb, cb = gs.rodas5p_stages_and_dense(_rhs, t, y, dt, 0.5)
-    np.testing.assert_array_equal(ya, yb)
-    for u, v in zip(ca, cb):
-        np.testing.assert_array_equal(u, v)
-    if hasattr(gs, "rodas5p_stages_and_error"):      # gradsolve versions that provide it: the public entry point and its hooks
-        for kw in ({}, dict(jac=lambda tt, yy, pp: jax.jacfwd(_rhs, argnums=1)(tt, yy, pp)),
-                   dict(solve_w=solve_w_fp32)):
-            a3, b3 = V.rodas5p_stages_and_error(_rhs, t, y, dt, 0.5, **kw), gs.rodas5p_stages_and_error(_rhs, t, y, dt, 0.5, **kw)
-            for u, v in zip(jax.tree_util.tree_leaves(a3), jax.tree_util.tree_leaves(b3)):
-                np.testing.assert_array_equal(u, v)
-
-
-def test_vendored_header_names_the_source_commit():
-    head = open(V.__file__).read(2000)
-    assert "c76ccaabda96d5a2f34947707a3a9a7c2d559f21" in head and "86b111a5251f7317c962b03ecbf8e7e6" in head
 
 
 def test_coloured_jacobian_equals_jacfwd():

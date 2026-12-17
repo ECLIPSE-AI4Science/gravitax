@@ -1,7 +1,7 @@
-"""compute_pk never starts a mode before the tables' first knot.
+"""compute_pk and compute_cls_and_pk never start a mode before the tables' first knot.
 
-The P(k) start rule max(min(0.01/k, tau_out[0]/2), 1e-5) is floored at the first knot of the background / thermodynamics
-tables (a = 1e-9, tau ~ 4.6e-4 Mpc) by solvers._floor_at_table."""
+The P(k) start rule max(min(0.01/k, tau_out[0]/2), 1e-5) and the joint rule max(min(0.001/k, 0.1), 1e-5) are floored at
+the first knot of the background / thermodynamics tables (a = 1e-9, tau ~ 4.6e-4 Mpc) by solvers._floor_at_table."""
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -21,6 +21,38 @@ def test_floor_is_identity_inside_the_table():
     assert solvers._floor_at_table(1e-4, object()) == 1e-4                                  # unknown type: no floor
 
 
+def test_joint_lane_starts_inside_the_table(fiducial_params, monkeypatch):
+    """The joint lane keeps the C_l rule where it starts inside the tables (k = 0.05) and starts at the first knot where
+    0.001 / k falls before it (k = 6.6 Mpc^-1, where a start outside the tables made the step size collapse at tolerances
+    ten times tighter than the defaults). The initial-state call is intercepted, so no ODE is solved."""
+    from gravitax.background import compute_background
+    from gravitax.perturbations import tabulate_perturbation_inputs
+    from gravitax.thermodynamics import compute_thermodynamics
+    bg = compute_background(fiducial_params)
+    pg = tabulate_perturbation_inputs(bg, compute_thermodynamics(bg, fiducial_params))
+    t_knot = float(solvers._spline_tau_min(pg['sp_a']))
+    starts = []
+
+    class _Stop(Exception):
+        pass
+
+    def _record(k, tau_start, *args, **kwargs):
+        starts.append(float(tau_start))
+        raise _Stop
+
+    monkeypatch.setattr(solvers, 'initial_state_adiabatic', _record)
+    args = (jnp.logspace(0.0, 4.0, 4), pg['bg_vec'], pg['sp_a'], pg['sp_opacity'], pg['sp_cs2'], pg['sp_vis'],
+            pg['sp_exptau'], jnp.asarray(bg['tau0']), jnp.float64(bg['grhornomass']), jnp.float64(bg['grhob']),
+            jnp.float64(bg['grhoc']), jnp.float64(pg['grho_rad']))
+    for k in (0.05, 6.6):
+        with pytest.raises(_Stop):
+            solvers._evolve_single_k_joint(jnp.asarray(k), *args, logrhonu_spline=pg['logrhonu_spline'],
+                                           has_massive_nu_pert=False, lmax=25)
+    assert starts[0] == pytest.approx(0.001 / 0.05, rel=1e-15)
+    assert 0.001 / 6.6 < t_knot
+    assert starts[1] == pytest.approx(t_knot, rel=1e-15)
+
+
 @pytest.mark.slow
 def test_compute_pk_high_k_finite_and_close_to_reference():
     """k = 48.33 and 100 Mpc^-1 at z = 0 for the massless fiducial: finite and within 1e-3 of the stored reference values."""
@@ -36,5 +68,7 @@ def test_compute_pk_high_k_finite_and_close_to_reference():
     k = np.array([48.32930238571752, 100.0])
     P = np.asarray(compute_pk(bg, th, p, z_arr=[0.0], k_arr=k)["P_k"])[0]
     assert np.all(np.isfinite(P))
-    P_ref = np.array([0.0037530914671094549, 0.00049662350001369252])   # GRAVITAX's own stored values
+    # GRAVITAX's own stored values, 1.1 defaults. Converged CAMB 1.6.5 (AccuracyBoost 4, k_per_logint 30, kmax 250, delta_nonu):
+    # 3.76678e-3, 4.98575e-4; these values are +0.109 % / +0.133 % from it, the 1.0.x values (3.75309e-3, 4.96624e-4) were -0.364 % / -0.391 %.
+    P_ref = np.array([0.0037708786750607686, 0.0004992373545230654])
     assert np.all(np.abs(P / P_ref - 1) < 1e-3), P / P_ref - 1

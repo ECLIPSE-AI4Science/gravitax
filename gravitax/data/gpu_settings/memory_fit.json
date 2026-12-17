@@ -1,0 +1,691 @@
+{
+ "measured": {
+  "commit": "73763bd4",
+  "date": "2026-12-15",
+  "device": "NVIDIA H200 NVL (143771 MiB)",
+  "bytes_limit": [
+   112593993728
+  ],
+  "method": "cold: the first call of a fresh process in new empty cache folders (JAX, XDG, source, gradsolve, CUDA JIT; Bessel tables shared); in-pool peak = jax memory_stats peak_bytes_in_use after the call; the route's own memory defaults; autotuner unpinned; analysis from the chunk-128 code's cold cells (see its entry)"
+ },
+ "margin": 0.1,
+ "bytes_limit_80gb_computed": 63872780563,
+ "settings": {
+  "accurate": {
+   "a": 39845977088,
+   "c": 255803544,
+   "d": 23350144,
+   "shape": {
+    "n": 2,
+    "bmin": 16,
+    "chunk": 128
+   },
+   "model": "a + c w(B) + d B",
+   "points": [
+    [
+     128,
+     59206222336
+    ],
+    [
+     256,
+     78566467584
+    ],
+    [
+     512,
+     84544104448
+    ]
+   ],
+   "largest_B": 1430,
+   "largest_B_80gb_computed": 144,
+   "source": "accurate",
+   "bmax_validated": 999,
+   "bmax_validated_peak_bytes": 97454159872,
+   "clean_points": [
+    [
+     128,
+     59206222336
+    ],
+    [
+     256,
+     78566467584
+    ],
+    [
+     512,
+     84544104448
+    ],
+    [
+     999,
+     97454159872
+    ]
+   ]
+  },
+  "accurate_cmb": {
+   "a": 93562109037,
+   "c": 0,
+   "d": 31883490,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 0
+   },
+   "model": "a + b B (w(B) proportional to B or constant over the points: c and d not separable)",
+   "points": [
+    [
+     64,
+     95602652416
+    ],
+    [
+     128,
+     95798024960
+    ],
+    [
+     4,
+     91862993152
+    ],
+    [
+     16,
+     92610709504
+    ],
+    [
+     32,
+     93608258304
+    ]
+   ],
+   "largest_B": 542,
+   "largest_B_80gb_computed": 0,
+   "source": "accurate_cmb",
+   "bmax_validated": 64,
+   "bmax_validated_peak_bytes": 95602652416,
+   "clean_points": [
+    [
+     4,
+     91862993152
+    ],
+    [
+     16,
+     92610709504
+    ],
+    [
+     32,
+     93608258304
+    ],
+    [
+     64,
+     95602652416
+    ]
+   ]
+  },
+  "analysis": {
+   "a": 12577544448,
+   "c": 594687392,
+   "d": 64561364,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 128
+   },
+   "model": "a + c w(B) + d B",
+   "points": [
+    [
+     64,
+     54769464832
+    ],
+    [
+     128,
+     96961385216
+    ],
+    [
+     256,
+     105225239808
+    ]
+   ],
+   "largest_B": 229,
+   "largest_B_80gb_computed": 70,
+   "source": "analysis (the chunk-128 code: cold cells at B 128 and 256 on 76cd32d5, 15 Dec, and B 64 on 73763bd4, where the code below the chunk is the same)",
+   "bmax_validated": 256,
+   "bmax_validated_peak_bytes": 105225239808,
+   "clean_points": [
+    [
+     64,
+     54769464832
+    ],
+    [
+     128,
+     96961385216
+    ],
+    [
+     256,
+     105225239808
+    ]
+   ]
+  },
+  "balanced": {
+   "a": 38662321512,
+   "c": 258741680,
+   "d": 8581490,
+   "shape": {
+    "n": 2,
+    "bmin": 16,
+    "chunk": 128
+   },
+   "model": "a + c w(B) + d B",
+   "points": [
+    [
+     128,
+     55612318208
+    ],
+    [
+     256,
+     72771499520
+    ],
+    [
+     512,
+     76174979328
+    ],
+    [
+     1024,
+     79691789824
+    ],
+    [
+     1536,
+     84214349568
+    ]
+   ],
+   "largest_B": 3972,
+   "largest_B_80gb_computed": 166,
+   "source": "balanced",
+   "bmax_validated": 2075,
+   "bmax_validated_peak_bytes": 92548723200,
+   "clean_points": [
+    [
+     128,
+     55612318208
+    ],
+    [
+     256,
+     72771499520
+    ],
+    [
+     512,
+     76174979328
+    ],
+    [
+     1024,
+     79691789824
+    ],
+    [
+     1536,
+     84214349568
+    ],
+    [
+     2075,
+     92548723200
+    ]
+   ]
+  },
+  "balanced_derivatives": {
+   "a": 52270054766,
+   "c": 0,
+   "d": 56407193,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 16
+   },
+   "model": "a + b B (w(B) proportional to B or constant over the points: c and d not separable)",
+   "points": [
+    [
+     16,
+     53172569856
+    ],
+    [
+     128,
+     59490175488
+    ]
+   ],
+   "largest_B": 972,
+   "largest_B_80gb_computed": 186,
+   "source": "balanced_derivatives (batches 16 and 128, gradsolve 0.6.1, H200)",
+   "bmax_validated": 128,
+   "bmax_validated_peak_bytes": 59490175488,
+   "clean_points": [
+    [
+     16,
+     53172569856
+    ],
+    [
+     128,
+     59490175488
+    ]
+   ]
+  },
+  "balanced_derivatives_b512": {
+   "a": 51849998452,
+   "c": 0,
+   "d": 82689081,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 16
+   },
+   "model": "a + b B (w(B) proportional to B or constant over the points: c and d not separable)",
+   "points": [
+    [
+     16,
+     53173023744
+    ],
+    [
+     512,
+     94186807808
+    ]
+   ],
+   "largest_B": 667,
+   "largest_B_80gb_computed": 132,
+   "source": "balanced_derivatives_b512 (batches 16 and 512, pre-rest on the GPU, memory fraction 0.75, gradsolve 0.6.1, H200)",
+   "bmax_validated": 512,
+   "bmax_validated_peak_bytes": 94186807808,
+   "clean_points": [
+    [
+     16,
+     53173023744
+    ],
+    [
+     512,
+     94186807808
+    ]
+   ]
+  },
+  "default": {
+   "a": 3079511845,
+   "c": 0,
+   "d": 18657833,
+   "shape": {
+    "n": 2,
+    "bmin": 256,
+    "chunk": 0
+   },
+   "model": "a + b B (w(B) proportional to B or constant over the points: c and d not separable)",
+   "points": [
+    [
+     512,
+     12632322560
+    ],
+    [
+     1024,
+     22172977664
+    ],
+    [
+     2048,
+     41288323584
+    ]
+   ],
+   "largest_B": 5336,
+   "largest_B_80gb_computed": 2962,
+   "source": "default",
+   "bmax_validated": 2628,
+   "bmax_validated_peak_bytes": 52115826688,
+   "clean_points": [
+    [
+     512,
+     12632322560
+    ],
+    [
+     1024,
+     22172977664
+    ],
+    [
+     2048,
+     41288323584
+    ],
+    [
+     2628,
+     52115826688
+    ]
+   ]
+  },
+  "default_derivatives": {
+   "a": 26067229597,
+   "c": 0,
+   "d": 43404538,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 64
+   },
+   "model": "a + b B (w(B) proportional to B or constant over the points: c and d not separable)",
+   "points": [
+    [
+     64,
+     28845120000
+    ],
+    [
+     128,
+     31456506368
+    ],
+    [
+     256,
+     34077968640
+    ],
+    [
+     2628,
+     139221255249
+    ]
+   ],
+   "largest_B": 1812,
+   "largest_B_80gb_computed": 791,
+   "source": "default_derivatives",
+   "bmax_validated": 1812,
+   "bmax_validated_peak_bytes": 86247276544,
+   "clean_points": [
+    [
+     64,
+     28845120000
+    ],
+    [
+     128,
+     31456506368
+    ],
+    [
+     256,
+     34077968640
+    ],
+    [
+     1812,
+     86247276544
+    ]
+   ]
+  },
+  "default_derivatives_b1": {
+   "a": 12861778681,
+   "c": 0,
+   "d": 268444679,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 64
+   },
+   "model": "a + b B (w(B) proportional to B or constant over the points: c and d not separable)",
+   "points": [
+    [
+     1,
+     13130223360
+    ],
+    [
+     16,
+     13130223360
+    ],
+    [
+     64,
+     28845120000
+    ]
+   ],
+   "largest_B": 337,
+   "largest_B_80gb_computed": 172,
+   "source": "default_derivatives_b1",
+   "bmax_validated": 337,
+   "bmax_validated_peak_bytes": 35996940800,
+   "clean_points": [
+    [
+     1,
+     13130223360
+    ],
+    [
+     16,
+     13130223360
+    ],
+    [
+     64,
+     28845120000
+    ],
+    [
+     337,
+     35996940800
+    ]
+   ]
+  },
+  "default_derivatives_b512": {
+   "a": 25646314282,
+   "c": 0,
+   "d": 45378750,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 64
+   },
+   "model": "a + b B (w(B) proportional to B or constant over the points: c and d not separable)",
+   "points": [
+    [
+     128,
+     31454794240
+    ],
+    [
+     256,
+     34077968640
+    ],
+    [
+     512,
+     39626419456
+    ],
+    [
+     2628,
+     141807522129
+    ]
+   ],
+   "largest_B": 1741,
+   "largest_B_80gb_computed": 765,
+   "source": "default_derivatives_b512",
+   "bmax_validated": 1741,
+   "bmax_validated_peak_bytes": 83172628480,
+   "clean_points": [
+    [
+     128,
+     31454794240
+    ],
+    [
+     256,
+     34077968640
+    ],
+    [
+     512,
+     39626419456
+    ],
+    [
+     1741,
+     83172628480
+    ]
+   ]
+  },
+  "default_pk_derivatives": {
+   "a": 36617716,
+   "c": 0,
+   "d": 19749152,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 0
+   },
+   "model": "a + b B (w(B) proportional to B or constant over the points: c and d not separable)",
+   "points": [
+    [
+     32,
+     668590592
+    ],
+    [
+     128,
+     1993800960
+    ],
+    [
+     512,
+     9957947648
+    ]
+   ],
+   "largest_B": 5181,
+   "largest_B_80gb_computed": 2938,
+   "source": "default_pk_derivatives",
+   "bmax_validated": 2628,
+   "bmax_validated_peak_bytes": 49114732544,
+   "clean_points": [
+    [
+     32,
+     668590592
+    ],
+    [
+     128,
+     1993800960
+    ],
+    [
+     512,
+     9957947648
+    ],
+    [
+     2628,
+     49114732544
+    ]
+   ]
+  },
+  "massive:accurate_cmb": {
+   "a": 90082693321,
+   "c": 0,
+   "d": 4000004238,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 0
+   },
+   "model": "a + b B (w(B) proportional to B or constant over the points: c and d not separable)",
+   "points": [
+    [
+     1,
+     79385663744
+    ],
+    [
+     4,
+     106082710272
+    ],
+    [
+     8,
+     108721787392
+    ]
+   ],
+   "largest_B": 5,
+   "largest_B_80gb_computed": 0,
+   "source": "massive:accurate_cmb",
+   "bmax_validated": 8,
+   "bmax_validated_peak_bytes": 108721787392,
+   "clean_points": [
+    [
+     1,
+     79385663744
+    ],
+    [
+     4,
+     106082710272
+    ],
+    [
+     5,
+     106839320064
+    ],
+    [
+     8,
+     108721787392
+    ]
+   ]
+  },
+  "massive:balanced": {
+   "a": 38492680960,
+   "c": 240848848,
+   "d": 26679668,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 128
+   },
+   "model": "a + c w(B) + d B",
+   "points": [
+    [
+     64,
+     55614505984
+    ],
+    [
+     128,
+     72736331008
+    ],
+    [
+     256,
+     76151328512
+    ]
+   ],
+   "largest_B": 1369,
+   "largest_B_80gb_computed": 86,
+   "source": "massive:balanced",
+   "bmax_validated": 1043,
+   "bmax_validated_peak_bytes": 98390003712,
+   "clean_points": [
+    [
+     64,
+     55614505984
+    ],
+    [
+     128,
+     72736331008
+    ],
+    [
+     256,
+     76151328512
+    ],
+    [
+     1043,
+     98390003712
+    ]
+   ]
+  },
+  "massive:default": {
+   "a": 9507974741,
+   "c": 46506991,
+   "d": 10091648,
+   "shape": {
+    "n": 1,
+    "bmin": 0,
+    "chunk": 256
+   },
+   "model": "a + c w(B) + d B",
+   "points": [
+    [
+     64,
+     13130287616
+    ],
+    [
+     256,
+     23997226240
+    ],
+    [
+     512,
+     26580688128
+    ]
+   ],
+   "largest_B": 8106,
+   "largest_B_80gb_computed": 3717,
+   "source": "massive:default",
+   "bmax_validated": 2628,
+   "bmax_validated_peak_bytes": 74399526144,
+   "clean_points": [
+    [
+     64,
+     13130287616
+    ],
+    [
+     256,
+     23997226240
+    ],
+    [
+     512,
+     26580688128
+    ],
+    [
+     2628,
+     74399526144
+    ]
+   ]
+  }
+ }
+}

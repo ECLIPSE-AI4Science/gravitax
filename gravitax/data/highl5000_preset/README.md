@@ -15,7 +15,8 @@ export HIGHL_DIR=<repo>/gravitax/data/highl5000_preset; source $HIGHL_DIR/highl5
 A gradient driver applies the setting itself when `E2E_HIGHL=1`. A
 driver of your own imports `gravitax.gpu.e2e_kernel`, then calls `gravitax.gpu.highl.apply(out_dir)` before it
 builds statics, the pre stage, the kernel or the post, and scales the per-node C_l tolerances by the returned
-`tol_factor`.
+`tol_factor`. `gravitax.gpu_spectra` applies its own tolerance (`GX_TOL_FACTOR` or the preset's tolerance factor), not
+`E2E_HIGHL_TOL_FACTOR`, except with massive neutrinos, where it applies `E2E_HIGHL_TOL_FACTOR` as this driver rule does.
 
 ## What the setting changes
 

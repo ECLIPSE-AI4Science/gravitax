@@ -15,6 +15,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from gravitax.utils import leggauss_cached
+
 
 def _wigner_d_recursion(cos_theta, lmax, m, mp):
     """Compute d^l_{m,m'}(theta) for l=0..lmax using three-term recursion in l.
@@ -161,7 +163,7 @@ def lensing_tables(lmax, ntheta=None, beta_max=None, taper=0.4, taper_kind="hann
     next nodes, which carry zero weight. beta_max applies to TT, EE and TE."""
     if ntheta is None:
         ntheta = default_ntheta(lmax)
-    cos_theta_np, weights_np = np.polynomial.legendre.leggauss(ntheta)
+    cos_theta_np, weights_np = leggauss_cached(ntheta)          # = np.polynomial.legendre.leggauss(ntheta), cached on disk
     if beta_max is not None:
         beta = np.arccos(cos_theta_np)                           # leggauss ascends in cos(beta): beta descends
         n_keep = int(np.sum(beta <= float(beta_max)))

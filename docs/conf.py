@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.abspath(".."))
 project = "GRAVITAX"
 author = "Alessio Spurio Mancini"
 copyright = "2026, Alessio Spurio Mancini"
-release = "1.0.0"
+release = "1.1.0"
 version = release
 
 extensions = [

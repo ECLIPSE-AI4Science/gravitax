@@ -1,4 +1,7 @@
 """Tests for the Bessel-table on-disk cache (~/.cache/gravitax/bessel/)."""
+import os
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -329,3 +332,201 @@ def test_saving_the_table_means_the_next_process_reads_it_instead_of_rebuilding(
     for i, (a, b) in enumerate(zip(first, second)):
         assert np.array_equal(np.asarray(a), np.asarray(b)), (
             f'table {i} read back from disk differs from the one that was written')
+
+
+# ---- tabulate_jl_cached: the GPU routes write the tables they build; atomic, corrupt = missing, unwritable = no crash ----
+def _fields_equal(a, b):
+    return (a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[7] == b[7]
+            and all(np.array_equal(np.asarray(x), np.asarray(y)) for x, y in zip(a[3:7], b[3:7])))
+
+
+def test_tabulate_jl_cached_writes_and_reads_back_bitwise(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(tmp_path))
+    from gravitax import los_integration as LI
+    _drop_memory_tables()
+    ells = np.array([2, 10, 40], dtype=int)
+    t1 = LI.tabulate_jl_cached(ells, 60.0, 0.01)
+    assert LI.LAST_BESSEL_BUILD['source'] == 'built' and LI.LAST_BESSEL_SAVE['status'] == 'written'
+    assert 'saved the spherical Bessel tables' in capsys.readouterr().out and 'BOLTZMANN_BESSEL_CACHE_WRITE=0' in LI.__doc__ + str(
+        LI.tabulate_jl_cached.__doc__)
+    files = list(tmp_path.glob('*.npz'))
+    assert len(files) == 1 and not list(tmp_path.glob('*.tmp')) and not list(tmp_path.glob('.*.tmp'))
+    _drop_memory_tables()
+    t2 = LI.tabulate_jl_cached(ells, 60.0, 0.01)
+    assert LI.LAST_BESSEL_BUILD['source'] == 'disk' and LI.LAST_BESSEL_SAVE['status'] == 'skipped'
+    assert _fields_equal(t1, t2)
+
+
+@pytest.mark.parametrize("damage", ["garbage", "truncated"])
+def test_partial_or_corrupt_file_counts_as_missing_and_is_replaced(tmp_path, monkeypatch, damage):
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(tmp_path))
+    from gravitax import los_integration as LI
+    _drop_memory_tables()
+    ells = np.array([2, 10, 40], dtype=int)
+    ref = LI.tabulate_jl_cached(ells, 60.0, 0.01)
+    (path,) = tmp_path.glob('*.npz')
+    raw = path.read_bytes()
+    path.write_bytes(b'not a zip file' if damage == 'garbage' else raw[: len(raw) // 2])
+    _drop_memory_tables()
+    t = LI.tabulate_jl_cached(ells, 60.0, 0.01)
+    assert LI.LAST_BESSEL_BUILD['source'] == 'built' and LI.LAST_BESSEL_SAVE['status'] == 'written'
+    assert _fields_equal(t, ref)
+    _drop_memory_tables()
+    assert _fields_equal(LI.tabulate_jl_cached(ells, 60.0, 0.01), ref) and LI.LAST_BESSEL_BUILD['source'] == 'disk'
+
+
+@pytest.mark.skipif(hasattr(os, 'geteuid') and os.geteuid() == 0, reason='root ignores directory permissions')
+def test_unwritable_directory_falls_back_without_a_crash(tmp_path, monkeypatch, capsys):
+    ro = tmp_path / 'ro'
+    ro.mkdir()
+    ro.chmod(0o555)
+    try:
+        monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(ro))
+        from gravitax import los_integration as LI
+        LI._SAVE_NOTICE.clear()
+        _drop_memory_tables()
+        ells = np.array([2, 10], dtype=int)
+        t = LI.tabulate_jl_cached(ells, 50.0, 0.01)
+        assert len(t) == 8 and LI.LAST_BESSEL_SAVE['status'] == 'unwritable'
+        assert not list(ro.iterdir())
+        assert 'could not be saved' in capsys.readouterr().out
+        # a cache directory that cannot even be created
+        monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(ro / 'sub'))
+        _drop_memory_tables()
+        LI.tabulate_jl_cached(ells, 50.0, 0.01)
+        assert LI.LAST_BESSEL_SAVE['status'] == 'unwritable'
+    finally:
+        ro.chmod(0o755)
+
+
+def test_write_can_be_turned_off(tmp_path, monkeypatch):
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(tmp_path))
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_WRITE', '0')
+    from gravitax import los_integration as LI
+    _drop_memory_tables()
+    LI.tabulate_jl_cached(np.array([2, 10], dtype=int), 50.0, 0.01)
+    assert LI.LAST_BESSEL_SAVE['status'] == 'disabled' and not list(tmp_path.glob('*.npz'))
+
+
+_WRITER = """
+import os, sys, time, numpy as np
+from gravitax import los_integration as LI
+t_go = float(sys.argv[1])
+while time.time() < t_go:
+    time.sleep(0.001)
+t = LI.tabulate_jl_cached(np.array([2, 10, 40, 90], dtype=int), 120.0, 0.01)
+np.savez(sys.argv[2], jl=np.asarray(t[3]), status=LI.LAST_BESSEL_SAVE.get('status'), source=LI.LAST_BESSEL_BUILD.get('source'))
+"""
+
+
+def test_two_processes_writing_at_once(tmp_path):
+    import subprocess, sys, time
+    cache = tmp_path / 'cache'
+    env = dict(os.environ, BOLTZMANN_BESSEL_CACHE_DIR=str(cache), JAX_PLATFORMS='cpu',
+               PYTHONPATH=os.pathsep.join([str(Path(__file__).resolve().parents[1])] + ([os.environ['PYTHONPATH']] if os.environ.get('PYTHONPATH') else [])))
+    go = time.time() + 6.0
+    ps = [subprocess.Popen([sys.executable, '-c', _WRITER, repr(go), str(tmp_path / f'r{i}.npz')], env=env) for i in range(2)]
+    assert all(p.wait(timeout=300) == 0 for p in ps)
+    r = [np.load(tmp_path / f'r{i}.npz') for i in range(2)]
+    assert np.array_equal(r[0]['jl'], r[1]['jl'])
+    assert len(list(cache.glob('*.npz'))) == 1 and not list(cache.glob('.*.tmp'))
+    assert sorted(str(x['status']) for x in r) in (['exists', 'written'], ['written', 'written'])
+    (f,) = cache.glob('*.npz')
+    assert (f.stat().st_mode & 0o777) == 0o644
+    from gravitax import los_integration as LI
+    _drop_memory_tables()
+    os.environ['BOLTZMANN_BESSEL_CACHE_DIR'] = str(cache)
+    try:
+        t = LI._tabulate_jl(np.array([2, 10, 40, 90], dtype=int), 120.0, 0.01)
+        assert LI.LAST_BESSEL_BUILD['source'] == 'disk' and np.array_equal(np.asarray(t[3]), r[0]['jl'])
+    finally:
+        del os.environ['BOLTZMANN_BESSEL_CACHE_DIR']
+
+
+def test_kernel_statics_use_the_cached_tabulation():
+    src = (Path(__file__).resolve().parents[1] / 'gravitax' / 'gpu' / 'e2e_kernel.py').read_text()
+    assert 'tabulate_jl_cached(np.asarray(ells)' in src
+
+
+def test_no_space_keeps_the_table_in_memory(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(tmp_path))
+    from gravitax import los_integration as LI
+    import collections
+    monkeypatch.setattr(LI.shutil, 'disk_usage', lambda p: collections.namedtuple('U', 'total used free')(10, 10, 0))
+    LI._SAVE_NOTICE.clear()
+    _drop_memory_tables()
+    t = LI.tabulate_jl_cached(np.array([2, 10], dtype=int), 50.0, 0.01)
+    assert len(t) == 8 and LI.LAST_BESSEL_SAVE['status'] == 'no space' and not list(tmp_path.glob('*.npz'))
+    assert 'not enough space' in capsys.readouterr().out
+
+
+def test_a_valid_file_written_meanwhile_is_kept(tmp_path, monkeypatch):
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(tmp_path))
+    from gravitax import los_integration as LI
+    _drop_memory_tables()
+    ells = np.array([2, 10], dtype=int)
+    t = LI._tabulate_jl(ells, 50.0, 0.01)
+    key = LI._bessel_cache_key(ells, LI._bucketed_x_max(50.0, 0.01), 0.01)
+    assert LI._bessel_disk_save(key, t, ells_compute=ells, overwrite='if_invalid') is True
+    m = (tmp_path / f'{key}.npz').stat().st_mtime_ns
+    assert LI._bessel_disk_save(key, t, ells_compute=ells, overwrite='if_invalid') is False
+    assert (tmp_path / f'{key}.npz').stat().st_mtime_ns == m
+
+
+def test_thread_count_follows_the_usable_cores_and_tables_are_bitwise(tmp_path, monkeypatch):
+    """The build uses every core of the affinity set (no 32 cap); the table is the same bit for bit at any thread count."""
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(tmp_path))
+    from gravitax import los_integration as LI
+    monkeypatch.delenv('BOLTZMANN_BESSEL_BUILD_WORKERS', raising=False)
+    usable = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+    assert LI._bessel_build_workers() == usable
+    ells = np.arange(2, 300, 7)
+    out = {}
+    for w in ('1', '3', str(max(4, usable))):
+        monkeypatch.setenv('BOLTZMANN_BESSEL_BUILD_WORKERS', w)
+        _drop_memory_tables()
+        out[w] = LI._tabulate_jl(ells, 200.0, 0.01)
+    ref = out['1']
+    assert all(_fields_equal(t, ref) for t in out.values())
+
+
+
+
+# The size cap of the write: a table above BESSEL_CACHE_WRITE_CAP stays in memory unless BOLTZMANN_BESSEL_CACHE_WRITE=1; one below
+# is written; the values never depend on the write.
+
+def test_a_table_above_the_cap_is_kept_in_memory(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(tmp_path / 'capped'))
+    monkeypatch.delenv('BOLTZMANN_BESSEL_CACHE_WRITE', raising=False)
+    from gravitax import los_integration as LI
+    ells = np.array([2, 10, 40], dtype=int)
+    _drop_memory_tables()
+    ref = LI.tabulate_jl_cached(ells, 60.0, 0.01)                   # below the default cap: written
+    assert LI.LAST_BESSEL_SAVE['status'] == 'written' and len(list((tmp_path / 'capped').glob('*.npz'))) == 1
+    need = sum(int(np.asarray(a).nbytes) for a in ref[3:7])
+    monkeypatch.setattr(LI, 'BESSEL_CACHE_WRITE_CAP', need - 1)       # the same table is now above the cap
+    monkeypatch.setattr(LI, '_CAP_NOTICE', [])
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_DIR', str(tmp_path / 'over'))
+    capsys.readouterr()
+    _drop_memory_tables()
+    t = LI.tabulate_jl_cached(ells, 60.0, 0.01)
+    assert LI.LAST_BESSEL_BUILD['source'] == 'built' and LI.LAST_BESSEL_SAVE['status'] == 'over cap'
+    assert not (tmp_path / 'over').exists() or not list((tmp_path / 'over').glob('*.npz'))
+    out = capsys.readouterr().out
+    assert 'kept in memory and not saved' in out and 'BOLTZMANN_BESSEL_CACHE_WRITE=1' in out
+    assert _fields_equal(t, ref)
+    _drop_memory_tables()
+    LI.tabulate_jl_cached(ells, 60.0, 0.01)                         # one notice per process
+    assert 'kept in memory' not in capsys.readouterr().out
+    monkeypatch.setenv('BOLTZMANN_BESSEL_CACHE_WRITE', '1')         # explicit opt-in: written despite the cap
+    _drop_memory_tables()
+    t2 = LI.tabulate_jl_cached(ells, 60.0, 0.01)
+    assert LI.LAST_BESSEL_SAVE['status'] == 'written' and len(list((tmp_path / 'over').glob('*.npz'))) == 1
+    assert _fields_equal(t2, ref)
+    _drop_memory_tables()
+    assert _fields_equal(LI.tabulate_jl_cached(ells, 60.0, 0.01), ref) and LI.LAST_BESSEL_BUILD['source'] == 'disk'
+
+
+def test_the_default_cap_keeps_the_route_tables_and_not_the_l5000_table():
+    from gravitax import los_integration as LI
+    assert 4.64e9 < LI.BESSEL_CACHE_WRITE_CAP < 41.2e9

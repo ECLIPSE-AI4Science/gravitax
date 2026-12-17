@@ -40,16 +40,12 @@ def _rec(builds):
 
 @pytest.mark.parametrize("mode, want", [("", "absent"), ("1", True), ("exact", "exact")])
 def test_recombination_build_option(monkeypatch, builds, mode, want):
-    if E.MNU > 0:
-        pytest.skip("massless-neutrino configuration only")
     monkeypatch.setattr(E, "LU_RECIP_FWD", mode)
     got = _rec(builds)
     assert got["lu"] == want and not got["has_tangents"]
 
 
 def test_recombination_key_changes_only_with_the_option(monkeypatch, builds):
-    if E.MNU > 0:
-        pytest.skip("massless-neutrino configuration only")
     monkeypatch.setattr(E, "LU_RECIP_FWD", "")
     k0, k0b = _rec(builds)["key"], _rec(builds)["key"]
     monkeypatch.setattr(E, "LU_RECIP_FWD", "1")

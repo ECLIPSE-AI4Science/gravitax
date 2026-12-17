@@ -71,8 +71,10 @@ class P5Tan(P5.P5):
         self.nt = int(nt)
         self.save_phases = tuple(save_phases)
         for j, (H, _, _) in enumerate(built):
-            assert int(H.nt) == self.nt, (j, H.nt, nt)
-            assert bool(H.has_saves) == (j in self.save_phases), (j, H.has_saves)
+            if not (int(H.nt) == self.nt):
+                raise AssertionError((j, H.nt, nt))
+            if not (bool(H.has_saves) == (j in self.save_phases)):
+                raise AssertionError((j, H.has_saves))
         # the latest end time of the phases built without saves, over their lanes: every save must lie after it (checked at run time through the
         # finite test of the merged saves, and by the caller's t_save[:, 0] > no_save_until)
         nos = [self.plan[j]["rule"][self.plan[j]["rule"] < P5.TAU0_HI] for j in range(len(built)) if j not in self.save_phases]

@@ -1,5 +1,5 @@
-"""Five-phase reduced-state P(k) kernel (opt-in five-phase P(k) kernel). Opt-in module: no
-default route imports it.
+"""Five-phase reduced-state P(k) kernel. gpu_pk_derivatives (gravitax.gpu_api_pk, setting default_pk_derivatives) runs it,
+through gravitax/gpu/pk_p5_tan.py and, with warp_bmax set, directly.
 
 Design: the right-hand sides rhs_gen and hier_cfg below are the phase right-hand sides. Per mode, five phases that
 depend on k only (and on tau0 only through the clip of an end time to tau0):
@@ -40,7 +40,8 @@ def rhs_gen(t, y, p, tab, hier, nu="hier", closure="ufa"):
     opacity_in = KS._lookup_flat(tab, 1, u)
     cs2_in = KS._lookup_flat(tab, 2, u)
     bgv = jnp.concatenate([p[1:7], jnp.asarray(KS._BG_TAIL, dtype=p.dtype)])
-    assert not _mg.mg_present(bgv)
+    if not (not _mg.mg_present(bgv)):
+        raise AssertionError
     k = p[0]
     mt = P._common_terms_from_a(a, y, k, bgv, KS._ZERO, ix_r=ix_r, ix_nu=hier["ix_nu"], nqmax=0, de_dynamical=False,
                                 ix_fld=None, de_model="fluid", curved=False, mg_ok=True, nu_scalar=False,
@@ -112,7 +113,8 @@ def rhs_gen(t, y, p, tab, hier, nu="hier", closure="ufa"):
         nr_lmax = (k * y[ix_r + lmaxnr - 1] - (lmaxnr + 1) * cothxor * y[ix_r + lmaxnr])
         nu_block = jnp.concatenate([jnp.array([nr0, nr1, nr2]), higher_nr, jnp.array([nr_lmax])])
     else:
-        assert nu == "fluid" and lmaxnr == 2
+        if not (nu == "fluid" and lmaxnr == 2):
+            raise AssertionError
         if closure == "ufa":
             nr2 = P._ufa_pi_rate(k, z, qr, pir, cot=cothxor)      # the closure of the blend and of the fluid right-hand side
         elif closure == "frozen":
@@ -238,11 +240,14 @@ class P5:
         self.K = np.asarray(nodes, dtype=np.float64)
         n = self.K.size
         wb = (int(warp_block),) * len(built) if np.ndim(warp_block) == 0 else tuple(int(b) for b in warp_block)
-        assert len(wb) == len(built), f"warp_block: one block or one per phase ({len(built)}), got {warp_block}"
-        assert mode in (None, "jit", "fuse", "plain"), mode
+        if not (len(wb) == len(built)):
+            raise AssertionError(f"warp_block: one block or one per phase ({len(built)}), got {warp_block}")
+        if not (mode in (None, "jit", "fuse", "plain")):
+            raise AssertionError(mode)
         self.built, self.built_w, self.bmax, self.warp_blocks, self.used = built, built_w, int(bmax), wb, "thread"
         self.warp_block, self.mode = wb[0], mode
-        assert built_w is None or [h["nvar"] for _, h, _ in built_w] == [h["nvar"] for _, h, _ in built]
+        if not (built_w is None or [h["nvar"] for _, h, _ in built_w] == [h["nvar"] for _, h, _ in built]):
+            raise AssertionError
         self.layouts = [H79] + [h for _, h, _ in built]                  # layout index s + 1 for phase s, 0 = the pre's y0
         tcur = np.asarray(t0n, dtype=np.float64).copy()
         done = np.zeros(n, bool)
@@ -256,7 +261,8 @@ class P5:
             tcur[act] = np.minimum(r[act], TAU0_HI)
             done |= act & (r >= TAU0_HI)
             last[nodes_j] = j
-        assert np.all(last >= 0), "a mode is in no phase"
+        if not (np.all(last >= 0)):
+            raise AssertionError("a mode is in no phase")
         self.last = last
         self.steps = None
         self._fns = {}

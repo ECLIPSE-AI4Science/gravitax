@@ -116,7 +116,8 @@ PRD_KEYS = ("A_s", "n_s", "k_pivot", "n_run", "h")
 def kernel_tangents(th):
     pr, tan = _tangents(th)
     mv = lambda v: jnp.moveaxis(v, 1, 0)                 # noqa: E731  (B, NT, ...) -> (NT, B, ...)
-    assert float(jnp.max(jnp.abs(tan["t0"]))) == 0.0, "t0 must be theta-independent"
+    if not (float(jnp.max(jnp.abs(tan["t0"]))) == 0.0):
+        raise AssertionError("t0 must be theta-independent")
     kt = dict(y0_dot=mv(tan["y0"]), p_dot=mv(tan["p"]), tab_dot=mv(tan["tab"]), src_dot=mv(tan["src"]),
               t_save_dot=mv(tan["t_save"]), tau0_dot=mv(tan["tau0"]), prd={k: mv(tan[k]) for k in PRD_KEYS})
     return pr, kt
@@ -128,7 +129,8 @@ def kernel_tangents(th):
 def make_post(k_out=K_OUT, z_rows=Z_POST):
     k_out = np.asarray(k_out, dtype=np.float64)
     rows = np.array([int(np.argmin(np.abs(Z_SAVE - z))) for z in z_rows])
-    assert np.allclose(Z_SAVE[rows], z_rows, atol=1e-12), (Z_SAVE[rows], z_rows)
+    if not (np.allclose(Z_SAVE[rows], z_rows, atol=1e-12)):
+        raise AssertionError((Z_SAVE[rows], z_rows))
     lnk_out, lnk_n = jnp.log(jnp.asarray(k_out)), jnp.log(K_NODES)
     ko, kn = jnp.asarray(k_out), K_NODES
 
@@ -200,7 +202,8 @@ def check(B=2):
     rows = E.reference_set_rows()[:B]
     th = _th_rows(rows)
     t = time.time(); pr = pre(th); jax.block_until_ready(pr); print(f"pre B={B}: {time.time() - t:.1f} s (incl. compile)")
-    assert float(jnp.max(pr["tau_tab0"])) <= T0_FLOOR, (np.asarray(pr["tau_tab0"]), T0_FLOOR)
+    if not (float(jnp.max(pr["tau_tab0"])) <= T0_FLOOR):
+        raise AssertionError((np.asarray(pr["tau_tab0"]), T0_FLOOR))
     print("first table knot per cosmology", np.asarray(pr["tau_tab0"]), "floor", T0_FLOOR)
     # 1. pre against kernel_spec.build_pk_inputs (same theta)
     thetas = [{k: float(v[c]) for k, v in th.items()} for c in range(B)]

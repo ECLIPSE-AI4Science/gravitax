@@ -158,7 +158,8 @@ def build_kernel_inputs(theta_list, *, thermo_kwargs=THERMO_KW, tau_out=None, k_
         sp = [g['sp_a']._u, g['sp_opacity']._u, g['sp_cs2']._u]
         Uc = np.asarray(sp[0]._x)
         for s in sp[1:]:
-            assert np.array_equal(np.asarray(s._x), Uc)
+            if not (np.array_equal(np.asarray(s._x), Uc)):
+                raise AssertionError
         Us.append(Uc)
         if tau_out is None:
             tau_out = np.asarray(place_tau_nodes(n_nodes=N_TAU, k_top=float(k[-1]), bg=bg, thermo=th,
@@ -227,7 +228,8 @@ def pack_tab(arrays, c):
     for j in range(3):
         parts += [arrays['Y'][c, j], arrays['S'][c, j]]
     out = np.concatenate(parts)
-    assert out.shape == (TAB_LEN,)
+    if not (out.shape == (TAB_LEN,)):
+        raise AssertionError
     return out
 
 
@@ -296,7 +298,8 @@ def dump_kernel_inputs(path, theta_list, tau_out=None, k_nodes=None):
     check_packed_tables(arrays)
     B = len(theta_list)
     for c in range(B):
-        assert np.allclose(arrays['bgv'][c][6:], _BG_TAIL), arrays['bgv'][c]
+        if not (np.allclose(arrays['bgv'][c][6:], _BG_TAIL)):
+            raise AssertionError(arrays['bgv'][c])
     np.savez(path, tab=np.stack([pack_tab(arrays, c) for c in range(B)]),
              p=np.stack([pack_p(arrays, c) for c in range(B)]), y0=arrays['y0'], t0=arrays['t0'],
              t_end=np.full(B, arrays['tau_out'][-1]), rtol=arrays['rtol'], atol=arrays['atol'],
@@ -333,7 +336,8 @@ def cls_from_sources(S, theta, tau_out, cache_dir):
     before = set(glob.glob(os.path.join(cache_dir, 'sources_*.npz')))
     prod = _cls_call(theta, tau_out, cache_dir)
     new = sorted(set(glob.glob(os.path.join(cache_dir, 'sources_*.npz'))) - before)
-    assert len(new) == 1, f"expected one new cache file, got {new}"
+    if not (len(new) == 1):
+        raise AssertionError(f"expected one new cache file, got {new}")
     path = new[0]
     with np.load(path, allow_pickle=False) as f:
         payload = {k: f[k] for k in f.files}
@@ -459,10 +463,12 @@ def pack_tab_mnu(arrays, c, logrhonu_spline, logpnu_spline):
     parts = [pack_tab(arrays, c)]
     for spl in (logrhonu_spline, logpnu_spline):
         x = np.asarray(spl._x)
-        assert x.shape == (N_NU,) and np.allclose(np.diff(x), (x[-1] - x[0]) / (N_NU - 1), rtol=1e-9, atol=0)
+        if not (x.shape == (N_NU,) and np.allclose(np.diff(x), (x[-1] - x[0]) / (N_NU - 1), rtol=1e-9, atol=0)):
+            raise AssertionError
         parts += [[x[0], (x[-1] - x[0]) / (N_NU - 1)], np.asarray(spl._y), np.asarray(spl._S)]
     out = np.concatenate(parts)
-    assert out.shape == (TAB_MNU_LEN,)
+    if not (out.shape == (TAB_MNU_LEN,)):
+        raise AssertionError
     return out
 
 
@@ -504,14 +510,16 @@ def build_kernel_inputs_mnu(theta_list, *, thermo_kwargs=THERMO_KW, tau_out=None
     objs = []
     for theta in theta_list:
         p = _params(theta)
-        assert float(p['mnu']) > 0.0, "build_kernel_inputs_mnu: theta without mnu > 0"
+        if not (float(p['mnu']) > 0.0):
+            raise AssertionError("build_kernel_inputs_mnu: theta without mnu > 0")
         bg = compute_background(p)
         th = compute_thermodynamics(bg, p, **(thermo_kwargs or {}))
         g = P.tabulate_perturbation_inputs(bg, th, uniform_interp=True, n_uniform=N_UNIFORM)
         sp = [g['sp_a']._u, g['sp_opacity']._u, g['sp_cs2']._u]
         Uc = np.asarray(sp[0]._x)
         for s in sp[1:]:
-            assert np.array_equal(np.asarray(s._x), Uc)
+            if not (np.array_equal(np.asarray(s._x), Uc)):
+                raise AssertionError
         if tau_out is None:
             tau_out = np.asarray(place_tau_nodes(n_nodes=N_TAU, k_top=float(k[-1]), bg=bg, thermo=th,
                                                  tau_range=(1.0, float(bg['tau0']) - 1.0)))
@@ -581,8 +589,7 @@ def check_mnu_flat(arrays, objs, c=0, n_points=200, seed=11):
 def reference_sources_mnu(arrays, obj, *, max_steps=MAX_STEPS):
     """Reference per-k kvaerno5 sources on the massive path for one cosmology: (N_K, N_TAU, 5). The call
     compute_cls's chunked path makes (assembly._solve_one_k_tol): scatter RHS, has_massive_nu_pert=True, lmax 12,
-    RSA/UFA thresholds at the _evolve_single_k defaults; tolerances from arrays['rtol'/'atol'] (per node);
-    solvers._LANE_ATOL_WEIGHT / _LANE_NORM_IDX as the caller sets them."""
+    RSA/UFA thresholds at the _evolve_single_k defaults; tolerances from arrays['rtol'/'atol'] (per node)."""
     g, bg = obj['pgrid'], obj['bg']
     to = jnp.asarray(arrays['tau_out'])
 
@@ -605,8 +612,10 @@ def dump_kernel_inputs_mnu(path, arrays, cells, rtol=None, atol=None):
     src_tab (B, N_TAU, 6), bgv (B, 11), tau0 (B,), norm_idx, nvar = 121, cells."""
     B = arrays['tab'].shape[0]
     for c in range(B):
-        assert np.allclose(arrays['bgv'][c][7:], _BG_TAIL[1:]), arrays['bgv'][c]
-        assert arrays['bgv'][c][6] > 0, "amnu = 0 in a massive dump"
+        if not (np.allclose(arrays['bgv'][c][7:], _BG_TAIL[1:])):
+            raise AssertionError(arrays['bgv'][c])
+        if not (arrays['bgv'][c][6] > 0):
+            raise AssertionError("amnu = 0 in a massive dump")
     np.savez(path, tab=arrays['tab'], p=np.stack([pack_p_mnu(arrays, c) for c in range(B)]), y0=arrays['y0'],
              t0=arrays['t0'], t_end=np.full(B, arrays['tau_out'][-1]),
              rtol=arrays['rtol'] if rtol is None else rtol, atol=arrays['atol'] if atol is None else atol,
@@ -623,8 +632,11 @@ def dump_kernel_inputs_mnu(path, arrays, cells, rtol=None, atol=None):
 # Against the C_ell kernel (everything else identical: tables, p rows, ICs, controller):
 #   rhs        rhs_flat_pk: the same bare concatenated hierarchy with the massless-neutrino tower at lmax PK_LMAXNR (50)
 #              instead of 12 (photons and polarisation stay at 12, so y[0:41] keep the C_ell layout up to the neutrino
-#              block, which grows: NVAR_PK = 79). P(k) depends on the massless-neutrino truncation (z independent),
-#              while the photon lmax has no effect.
+#              block, which grows: NVAR_PK = 79). P(k) depends on both truncations (fractional changes, the same at z = 0
+#              and z = 1, mean over each k range in ln k):
+#              raising photons and polarisation from lmax 12 to 50 lowers P(k) by 5e-5 of its value at k = 0.05-0.2 Mpc^-1;
+#              raising the massless neutrinos from lmax 50 to 100 lowers it by 3.5e-5, 1.6e-4 and 4.8e-4 at k = 0.2-0.5,
+#              0.5-2 and 2-10 Mpc^-1. P(k) is converged with photons and polarisation at lmax 30 and neutrinos at 100.
 #   k nodes    pk_k_nodes(): PK_PANELS composite Chebyshev nodes in ln k (106), interpolation of delta / k^2 by
 #              assembly._panel_barycentric_interp1d (as compute_cls's 'cheb_panels').
 #   start      pk_start_times: the C_ell rule max(min(0.001/k, 0.1), 1e-5) floored at the tables' first knot
@@ -657,8 +669,10 @@ _PK_EDGES = (tuple(float(x) for x in _os.environ["GX_PK_EDGES"].split(",")) if _
              else (1e-4, 3e-3, 0.02, 0.4, 5.0, 100.0))
 PK_PANELS = (_PK_EDGES,
              tuple(int(x) for x in (_os.environ.get("GX_PK_NCOUNTS") or "8,12,60,20,10").split(",")))
-assert len(PK_PANELS[1]) == len(PK_PANELS[0]) - 1 and min(PK_PANELS[1]) >= 2, PK_PANELS
-assert all(b > a for a, b in zip(PK_PANELS[0], PK_PANELS[0][1:])), PK_PANELS
+if not (len(PK_PANELS[1]) == len(PK_PANELS[0]) - 1 and min(PK_PANELS[1]) >= 2):
+    raise AssertionError(PK_PANELS)
+if not (all(b > a for a, b in zip(PK_PANELS[0], PK_PANELS[0][1:]))):
+    raise AssertionError(PK_PANELS)
 PK_NORM_IDX = (0, 1, 2, 3)
 PK_NSRC = 3
 PK_MAX_STEPS = 32768
@@ -735,15 +749,18 @@ def build_pk_inputs(theta_list, *, z=PK_Z, k_nodes=None, thermo_kwargs=THERMO_KW
         sp = [g['sp_a']._u, g['sp_opacity']._u, g['sp_cs2']._u]
         U = np.asarray(sp[0]._x)
         for s in sp[1:]:
-            assert np.array_equal(np.asarray(s._x), U)
+            if not (np.array_equal(np.asarray(s._x), U)):
+                raise AssertionError
         one = dict(U=U[None], Y=np.stack([np.asarray(s._y) for s in sp])[None], S=np.stack([np.asarray(s._S) for s in sp])[None])
         tab = pack_tab(one, 0)
         tau = np.atleast_1d(np.array(conformal_time(jnp.asarray(1.0 / (1.0 + z_save)), bg), dtype=np.float64))
         tau0 = float(bg['tau0'])
-        assert np.all(np.diff(tau) > 0) and abs(tau[-1] - tau0) < 1e-6 * tau0, (tau[-1], tau0)
+        if not (np.all(np.diff(tau) > 0) and abs(tau[-1] - tau0) < 1e-6 * tau0):
+            raise AssertionError((tau[-1], tau0))
         tau[-1] = tau0          # the table's last knot; conformal_time agrees to round-off
         bgv = np.asarray(g['bg_vec'])
-        assert np.allclose(bgv[6:], _BG_TAIL), bgv
+        if not (np.allclose(bgv[6:], _BG_TAIL)):
+            raise AssertionError(bgv)
         t0 = pk_start_times(k, tab)
         to = jnp.asarray(tau)
         out["t0"].append(t0); out["tau_save"].append(tau); out["tab"].append(tab)
@@ -782,17 +799,20 @@ def reference_pk_sources(arrays, c, *, max_steps=PK_MAX_STEPS):
     controller (PID 0.25 / 0.8, scale atol + rtol max(|y_n|, |y_n+1|)) on PK_NORM_IDX, per-mode rtol / atol and start.
     Returns (S (N_K, NZ, 3), n_accepted (N_K,), n_rejected (N_K,)). """
     import diffrax
+    from gravitax.solver_status import diffeqsolve as _diffeqsolve
     idx = jnp.asarray(PK_NORM_IDX)
 
     @jax.jit
     def one(y0, t0, rt, at, prow, tab, ts, s4):
         ctrl = diffrax.PIDController(rtol=rt, atol=at, norm=lambda x: jnp.sqrt(jnp.mean(x[idx] ** 2)),
                                      pcoeff=0.25, icoeff=0.8, dcoeff=0.0)
-        sol = diffrax.diffeqsolve(diffrax.ODETerm(lambda t, y, a: rhs_flat_pk(t, y, prow, tab)), diffrax.Kvaerno5(),
+        sol = _diffeqsolve(diffrax.ODETerm(lambda t, y, a: rhs_flat_pk(t, y, prow, tab)), diffrax.Kvaerno5(),
                                   t0=t0, t1=ts[-1], dt0=None, y0=y0, saveat=diffrax.SaveAt(ts=ts),
                                   stepsize_controller=ctrl, max_steps=max_steps, throw=False)
+        ok = sol.result == diffrax.RESULTS.successful
         S = jax.vmap(lambda t, y, s: sources_flat_pk(t, y, prow, s))(ts, sol.ys, s4)
-        return S, sol.stats['num_accepted_steps'], sol.stats['num_rejected_steps'], sol.result == diffrax.RESULTS.successful
+        S = jnp.where(ok, S, jnp.nan)       # a mode that stopped early is NaN (and raises below)
+        return S, sol.stats['num_accepted_steps'], sol.stats['num_rejected_steps'], ok
     tab, ts, s4 = jnp.asarray(arrays['tab'][c]), jnp.asarray(arrays['tau_save'][c]), jnp.asarray(arrays['src_tab'][c])
     S, na, nr = [], [], []
     for i in range(arrays['k'].size):
@@ -919,7 +939,8 @@ def make_flat_mnu(lane='cl', nqmax=4, lmaxnu=20, fluid=False, lmaxnr=None, nr_fl
     if lmaxg != L['l_max_photon']:
         key = key + (('lmaxg', lmaxg),)
     if nr_fluid:
-        assert kind is not None, "This configuration is not available in this release."
+        if not (kind is not None):
+            raise NotImplementedError("This configuration is not available in this release.")
         key = key + ('ur',)
     if key in _FLAT_MNU_CACHE:
         return _FLAT_MNU_CACHE[key]
@@ -1038,19 +1059,22 @@ def build_kernel_inputs_mnu_fast(theta_list, *, lane='cl', opts=None, thermo_kwa
     objs = []
     for theta in theta_list:
         prm = _params(theta)
-        assert float(prm['mnu']) > 0.0, "build_kernel_inputs_mnu_fast: theta without mnu > 0"
+        if not (float(prm['mnu']) > 0.0):
+            raise AssertionError("build_kernel_inputs_mnu_fast: theta without mnu > 0")
         bg = compute_background(prm)
         th = compute_thermodynamics(bg, prm, **(thermo_kwargs or {}))
         g = P.tabulate_perturbation_inputs(bg, th, uniform_interp=True, n_uniform=N_UNIFORM)
         sp = [g['sp_a']._u, g['sp_opacity']._u, g['sp_cs2']._u]
         U = np.asarray(sp[0]._x)
         for s in sp[1:]:
-            assert np.array_equal(np.asarray(s._x), U)
+            if not (np.array_equal(np.asarray(s._x), U)):
+                raise AssertionError
         one = dict(U=U[None], Y=np.stack([np.asarray(s._y) for s in sp])[None],
                    S=np.stack([np.asarray(s._S) for s in sp])[None])
         tab = pack_tab_mnu(one, 0, g['logrhonu_spline'], g['logpnu_spline'])
         bgv = np.asarray(g['bg_vec'])
-        assert np.allclose(bgv[7:], _BG_TAIL[1:]) and bgv[6] > 0, bgv
+        if not (np.allclose(bgv[7:], _BG_TAIL[1:]) and bgv[6] > 0):
+            raise AssertionError(bgv)
         tau0 = float(bg['tau0'])
         if lane == 'cl':
             if tau_out is None:
@@ -1059,7 +1083,8 @@ def build_kernel_inputs_mnu_fast(theta_list, *, lane='cl', opts=None, thermo_kwa
             saves, t0 = np.asarray(tau_out), t0_cl
         else:
             saves = np.atleast_1d(np.array(conformal_time(jnp.asarray(1.0 / (1.0 + z_save)), bg), dtype=np.float64))
-            assert np.all(np.diff(saves) > 0) and abs(saves[-1] - tau0) < 1e-6 * tau0, (saves[-1], tau0)
+            if not (np.all(np.diff(saves) > 0) and abs(saves[-1] - tau0) < 1e-6 * tau0):
+                raise AssertionError((saves[-1], tau0))
             saves[-1] = tau0
             t0 = pk_start_times(k, tab)
             out["tau_save"].append(saves)

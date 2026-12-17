@@ -40,7 +40,8 @@ The environment is put in place in this order, before those modules are imported
        E2E_KERNEL_DEVICE             kernel_device: gpu (cpu for a test run, which also sets JAX_PLATFORMS=cpu and
                                      CUDA_VISIBLE_DEVICES='', and jax's jax_platforms option: jax is already imported)
        E2E_ENGINE_DIR                = GRADSOLVE_DIR when it is set (a gradsolve checkout or export, put first on sys.path)
-       XLA_PYTHON_CLIENT_PREALLOCATE false; TF_GPU_ALLOCATOR cuda_malloc_async
+       XLA_PYTHON_CLIENT_*            the setting's values (the caller's own values win); the route adds none, so XLA's
+                                     defaults apply (BFC allocator, preallocated)
        GRADSOLVE_CPU_THREADS         when PRE_REC=kernel and E2E_PRE_DEVICE=cpu: kept if set, else the usable cores
                                      (os.sched_getaffinity)
        OMP_NUM_THREADS               same condition: kept if set, else 1
@@ -72,7 +73,7 @@ from gravitax import gpu_api as API
 
 PARAMS = ("omega_b_h2", "omega_c_h2", "h", "ln10^10A_s", "n_s", "tau_reion")     # theta order (PARAMS)
 DIRECTION_NAMES = {"ln10^10A_s": "logA"}                                          # output names of PARAMS where they differ
-SETTINGS = ("default_derivatives", "default_derivatives_b1", "default_derivatives_b512")
+SETTINGS = ("default_derivatives", "default_derivatives_b1", "default_derivatives_b512", "balanced_derivatives", "balanced_derivatives_b512")
 F64_SETTING, F64_TOL_FACTOR = "default_derivatives", 0.1
 _F64_CHILD = "import sys; from gravitax.gpu_api_grad import _f64_main; _f64_main(sys.argv[1:])"
 ELL_MAX = 2500
@@ -123,7 +124,7 @@ def route_environment(setting, kernel_device="gpu", base=None, settings_env=None
         out["JAX_PLATFORMS"], out["CUDA_VISIBLE_DEVICES"] = "cpu", ""
     if base.get("GRADSOLVE_DIR"):
         out["E2E_ENGINE_DIR"] = base["GRADSOLVE_DIR"]
-    out["XLA_PYTHON_CLIENT_PREALLOCATE"], out["TF_GPU_ALLOCATOR"] = "false", "cuda_malloc_async"
+    out.update({k: base[k] for k in out if k.startswith(api._MEMORY_VARS) and k in base})   # the caller's memory variables win
     out["E2E_LABEL"] = (f"gravitax.gpu_derivatives: value + Jacobian (settings {setting}; tolerance factor "
                         f"{out.get('GX_GRAD_TOL_FACTOR') or env.get('PRESET_TOL_FACTOR')}; PRE_REC={out['PRE_REC']})")
     if out["PRE_REC"] == "kernel" and out["E2E_PRE_DEVICE"] == "cpu":
@@ -189,9 +190,6 @@ def apply_environment(setting, kernel_device="gpu", tol_factor=None):
     for mod, name, read in REREAD:      # step 4
         if mod in sys.modules:
             setattr(sys.modules[mod], name, read(os.environ))
-    if kernel_device == "gpu" and _jax_backends_started():
-        warnings.warn("gravitax.gpu_derivatives: JAX had already started; the XLA variables of the "
-                      "setting are not applied", RuntimeWarning, stacklevel=3)
     _STATE["key"], _STATE["env"] = key, applied
     return applied
 
@@ -242,26 +240,35 @@ class _Route:
     def __init__(self, env, kernel_device, donor):
         self.env = env
         # ---- environment asserts -----------------------------------------------------------------------------------------
-        assert os.environ.get("E2E_PRE_DEVICE") in ("cpu", "gpu"), "E2E_PRE_DEVICE: cpu or gpu"
+        if not (os.environ.get("E2E_PRE_DEVICE") in ("cpu", "gpu")):
+            raise AssertionError("E2E_PRE_DEVICE: cpu or gpu")
         self.REC = os.environ.get("E2E_REC", "segscan")
-        assert os.environ.get("PRE_REC", "jax") == {"segscan": "jax", "gpu": "kernel"}[self.REC], \
-            f"PRE_REC={os.environ.get('PRE_REC', 'jax')} does not match E2E_REC={self.REC}"
-        assert os.environ.get("E2E_LENSED") == "1" and os.environ.get("E2E_PP_LIMBER") == "1", "settings file not applied"
-        assert not os.environ.get("PK_TOL_FACTOR"), "PK_TOL_FACTOR would scale the P(k) tolerances a second time"
-        assert not int(os.environ.get("E2E_CHUNK") or 0), "This configuration is not available in this release."
-        assert os.environ.get("E2E_HIGHL") != "1", "This configuration is not available in this release."
+        if not (os.environ.get("PRE_REC", "jax") == {"segscan": "jax", "gpu": "kernel"}[self.REC]):
+            raise AssertionError(f"PRE_REC={os.environ.get('PRE_REC', 'jax')} does not match E2E_REC={self.REC}")
+        if not (os.environ.get("E2E_LENSED") == "1" and os.environ.get("E2E_PP_LIMBER") == "1"):
+            raise AssertionError("settings file not applied")
+        if not (not os.environ.get("PK_TOL_FACTOR")):
+            raise AssertionError("PK_TOL_FACTOR would scale the P(k) tolerances a second time")
+        if not (not int(os.environ.get("E2E_CHUNK") or 0)):
+            raise NotImplementedError("This configuration is not available in this release.")
+        if not (os.environ.get("E2E_HIGHL") != "1"):
+            raise NotImplementedError("This configuration is not available in this release.")
         self.SETTINGS = os.environ.get("GX_GRAD_SETTINGS") or None
         self.FACTOR = float(os.environ.get("GX_GRAD_TOL_FACTOR") or os.environ["PRESET_TOL_FACTOR"])
-        assert self.SETTINGS or self.FACTOR == 0.1, self.FACTOR
-        assert os.environ.get("GX_GRAD_PK", "1") == "0", "This configuration is not available in this release."
+        if not (self.SETTINGS or self.FACTOR == 0.1):
+            raise AssertionError(self.FACTOR)
+        if not (os.environ.get("GX_GRAD_PK", "1") == "0"):
+            raise NotImplementedError("This configuration is not available in this release.")
         self.POST_CHUNK0 = int(os.environ.get("GX_GRAD_POST_CHUNK") or 0)
         self.HOST_FROM = int(os.environ.get("GX_GRAD_HOST_FROM") or 10 ** 9)
         self.LAYOUTS = ("engine", "devraw", "host")    # the kernel output path
         self.LAYOUT0 = os.environ.get("GX_GRAD_LAYOUT") or "engine"
-        assert self.LAYOUT0 in self.LAYOUTS, self.LAYOUT0
+        if not (self.LAYOUT0 in self.LAYOUTS):
+            raise AssertionError(self.LAYOUT0)
         self.DIRS_PER_CALL = int(os.environ.get("GX_GRAD_DIRS_PER_CALL") or 6)
         self.GRAD_DIRS = os.environ.get("GX_GRAD_DIRS") or "nt4"
-        assert self.GRAD_DIRS in ("nt4", "nt3"), self.GRAD_DIRS
+        if not (self.GRAD_DIRS in ("nt4", "nt3")):
+            raise AssertionError(self.GRAD_DIRS)
         self.LENS_PALLAS = (tuple(int(x) for x in os.environ["GX_GRAD_LENS_PALLAS"].split(","))
                             if os.environ.get("GX_GRAD_LENS_PALLAS") else None)
         self.LENS_PASS = int(os.environ.get("GX_GRAD_LENS_PASS") or 128)
@@ -271,14 +278,26 @@ class _Route:
         LOS_B_PROJ = os.environ.get("GX_GRAD_LOS_BATCHED_PROJ") or None
         LOS_B_PREC = os.environ.get("GX_GRAD_LOS_BATCHED_PREC") or None
         LOS_B_LBATCH = int(os.environ.get("GX_GRAD_LOS_BATCHED_LBATCH") or 0) or None
-        assert LOS_B_PROJ in (None, "f64", "f32"), LOS_B_PROJ
+        if not (LOS_B_PROJ in (None, "f64", "f32")):
+            raise AssertionError(LOS_B_PROJ)
 
         import jax
         import jax.numpy as jnp
         jax.config.update("jax_enable_x64", True)
+        tridiag = os.environ.get("GX_TRIDIAG") or None      # the spline tables' tridiagonal solves, as the forward route (gpu_api._configure)
+        if tridiag:
+            from gravitax import spline as _spline
+            if not (tridiag in ("lax", "pcr")):
+                raise AssertionError(tridiag)
+            _spline._TRIDIAG = tridiag
         from gravitax.gpu import e2e_kernel as E
         from gravitax._verbose import quiet_kernel_builds
         quiet_kernel_builds()
+        if os.environ.get("E2E_KMID"):     # the setting's k-panel split (gravitax.gpu.highl.apply_kmid), before pre_tangents reads the nodes
+            from gravitax.gpu import highl as _hl
+            _kc = Path(os.environ.get("BOLTZMANN_CACHE_DIR") or Path.home() / ".cache" / "boltzmann_jax") / "gpu_api_grad_kmid"
+            _kc.mkdir(parents=True, exist_ok=True)
+            self.KMID_REC = _hl.apply_kmid(str(_kc))
         from gravitax.gpu import pre_tangents as PT
         from gravitax.gpu import pk_d1_problem as PK
         from gravitax import kernel_spec as KS
@@ -286,35 +305,47 @@ class _Route:
         self.jax, self.jnp, self.E, self.PT, self.C = jax, jnp, E, PT, C
         self.gradsolve_file = getattr(sys.modules.get("gradsolve"), "__file__", None)
 
-        assert (PT.PRE_REC == "jax" and PT.REC_TANGENTS is PT.rec_tangents_jax) or (PT.PRE_REC == "kernel" and self.REC == "gpu")
-        assert E.MNU == 0.0 and not E.SRC6 and E.LENSED and E.PP_LIMBER
-        assert not (E.KPREC or E.KLAYOUT or E.REC_DEVICE), \
-            f"unsupported kernel options: E2E_KERNEL_PRECISION={E.KPREC} E2E_KERNEL_LAYOUT={E.KLAYOUT} E2E_REC_DEVICE={E.REC_DEVICE}"
-        assert E.STEP_LANE is None or (self.SETTINGS and not E.STEP_LANE.rsa), E.STEP_LANE
-        assert int(E.NVAR_C) == 60 or self.SETTINGS, E.NVAR_C
-        assert float(E.BASE["T_cmb"]) == 2.7255 and E.BASE.get("recombination") != "recfast_he_fit"
-        assert not (E.PP_WEYL or E.PP_NONLIN), "This configuration is not available in this release."
-        assert tuple(PT.DIRS) == ("omega_b_h2", "omega_c_h2", "h", "tau_reion") == tuple(PK.DIRS)
+        if not ((PT.PRE_REC == "jax" and PT.REC_TANGENTS is PT.rec_tangents_jax) or (PT.PRE_REC == "kernel" and self.REC == "gpu")):
+            raise AssertionError
+        if not (E.MNU == 0.0 and not E.SRC6 and E.LENSED and E.PP_LIMBER):
+            raise AssertionError
+        if not (not (E.KPREC or E.KLAYOUT or E.REC_DEVICE)):
+            raise AssertionError(f"unsupported kernel options: E2E_KERNEL_PRECISION={E.KPREC} E2E_KERNEL_LAYOUT={E.KLAYOUT} E2E_REC_DEVICE={E.REC_DEVICE}")
+        if not (E.STEP_LANE is None or (self.SETTINGS and not E.STEP_LANE.rsa)):
+            raise AssertionError(E.STEP_LANE)
+        if not (int(E.NVAR_C) == 60 or self.SETTINGS):
+            raise AssertionError(E.NVAR_C)
+        if not (float(E.BASE["T_cmb"]) == 2.7255 and E.BASE.get("recombination") != "recfast_he_fit"):
+            raise AssertionError
+        if not (not (E.PP_WEYL or E.PP_NONLIN)):
+            raise NotImplementedError("This configuration is not available in this release.")
+        if not (tuple(PT.DIRS) == ("omega_b_h2", "omega_c_h2", "h", "tau_reion") == tuple(PK.DIRS)):
+            raise AssertionError
         if self.GRAD_DIRS == "nt3":
             PT.DIRS = tuple(PT.DIRS[:3])               # before anything is traced
-            assert PT.D_REC == 3 == len(PT.DIRS)
+            if not (PT.D_REC == 3 == len(PT.DIRS)):
+                raise AssertionError
         self.DIRS = tuple(PT.DIRS)
         self.NT, self.NS, self.NK, self.NV = len(self.DIRS), 5, int(E.N_K), int(E.NVAR_C)
-        assert self.NT == (4 if self.GRAD_DIRS == "nt4" else 3)
+        if not (self.NT == (4 if self.GRAD_DIRS == "nt4" else 3)):
+            raise AssertionError
         self.NP = self.NT + 2                          # line-of-sight directions: DIRS + (ln A_s, n_s)
         self.P6_TO_CANON = (0, 1, 2, 4, 5, 3)
         self.AVAIL = [True] * 6 if self.NT == 4 else [True] * 5 + [False]
         self.CPU = jax.devices("cpu")[0]
         self.GPU = jax.devices()[0]
         self.KDEV = "cpu" if os.environ.get("E2E_KERNEL_DEVICE") == "cpu" else "cuda"
-        assert self.KDEV == ("cpu" if kernel_device == "cpu" else "cuda"), (self.KDEV, kernel_device)
-        assert self.KDEV == "cpu" or self.GPU.platform == "gpu", self.GPU
+        if not (self.KDEV == ("cpu" if kernel_device == "cpu" else "cuda")):
+            raise AssertionError((self.KDEV, kernel_device))
+        if not (self.KDEV == "cpu" or self.GPU.platform == "gpu"):
+            raise AssertionError(self.GPU)
         THR = dict(cpu_threads=True) if self.KDEV == "cpu" else {}
 
         # ---- tolerances: the preset's unscaled file x FACTOR -----------------------------------------------------------------
         self.TOLS = os.path.realpath(E.TOLS_FILE)
         TV = np.load(self.TOLS)
-        assert np.allclose(TV["k"], np.asarray(E.K_NODES), rtol=1e-12, atol=0)
+        if not (np.allclose(TV["k"], np.asarray(E.K_NODES), rtol=1e-12, atol=0)):
+            raise AssertionError
         self.TV_RTOL, self.TV_ATOL = np.asarray(TV["rtol"]), np.asarray(TV["atol"])
         self.CL_RTOL, self.CL_ATOL = TV["rtol"] * self.FACTOR, TV["atol"] * self.FACTOR
         self.TOLREC = {}
@@ -331,19 +362,24 @@ class _Route:
                                                                E.KOPT_BUILD.get("atol_weight"))
         if E.STEP_LANE is not None:
             _lane_build, _ = E._SL.kernel_options(E.STEP_LANE, E._HIER_C)
-            assert _lane_build.get("psi_until") == PSI_UNTIL and set(_lane_build) <= {"psi_until"}, (_lane_build, PSI_UNTIL)
+            if not (_lane_build.get("psi_until") == PSI_UNTIL and set(_lane_build) <= {"psi_until"}):
+                raise AssertionError((_lane_build, PSI_UNTIL))
         if os.environ.get("E2E_RESIDUAL"):
-            assert os.environ["E2E_RESIDUAL"] == RESIDUAL, (os.environ["E2E_RESIDUAL"], RESIDUAL)
+            if not (os.environ["E2E_RESIDUAL"] == RESIDUAL):
+                raise AssertionError((os.environ["E2E_RESIDUAL"], RESIDUAL))
         BUILD_CL = dict(tangents=self.NT, sources=E.SRC_C, src_row=4, controller="gravitax", norm_idx=tuple(range(6)),
                         psi_guard=tuple(E.PSI_GUARD_C), device=self.KDEV, live=True, fmad=True, **E.KOPT_BUILD, **THR,
                         residual_check=RESIDUAL_BUILD, **({"psi_until": PSI_UNTIL} if PSI_UNTIL else {}))
-        assert self.SETTINGS or list(BUILD_CL["psi_guard"]) == [0.001, 6, 36], BUILD_CL["psi_guard"]
+        if not (self.SETTINGS or list(BUILD_CL["psi_guard"]) == [0.001, 6, 36]):
+            raise AssertionError(BUILD_CL["psi_guard"])
         LU_RECIP = os.environ.get("GX_GRAD_LU_RECIPROCAL") or ""
-        assert LU_RECIP in ("", "1", "exact"), LU_RECIP
+        if not (LU_RECIP in ("", "1", "exact")):
+            raise AssertionError(LU_RECIP)
         if LU_RECIP:
             BUILD_CL["lu_reciprocal"] = True if LU_RECIP == "1" else "exact"
         SRC_DTYPE = os.environ.get("GX_GRAD_SRC_DTYPE") or ""
-        assert SRC_DTYPE in ("", "float32"), SRC_DTYPE
+        if not (SRC_DTYPE in ("", "float32")):
+            raise AssertionError(SRC_DTYPE)
         if SRC_DTYPE:
             BUILD_CL["src_dtype"] = SRC_DTYPE
         BUILD_CL_DEF = TLAY.per_thread_kw(BUILD_CL, env=env)
@@ -355,16 +391,44 @@ class _Route:
         self.SP_BMIN = TLAY.sp_bmin(env=env)
         self.H_CL_SP = C.build(E.RHS_C, self.NV, 7, KS.TAB_LEN, **dict(BUILD_CL_DEF, shared_primal=True)) if self.SP_BMIN else None
         self.KLAY = TLAY.config(env=env)
-        self.H_CL_W = TLAY.build_warp(C, E.RHS_C, self.NV, 7, KS.TAB_LEN, BUILD_CL, self.KLAY) if self.KLAY else None
+        self.H_CL_W = TLAY.build_warp(C, E.RHS_C, self.NV, 7, KS.TAB_LEN, BUILD_CL, self.KLAY, tan_kw=TAN_KW) if self.KLAY else None
+        # GX_GRAD_KERNEL_HYBRID=M (opt-in; unset = no build, nothing changes): at B <= GX_GRAD_KERNEL_HYBRID_BMAX (16) the M slowest
+        # modes (GX_GRAD_KERNEL_COST) run on the warp layout and the rest on H_CL, in one launch (tangent_layout.hybrid_*).
+        self.HYB = TLAY.hybrid_config(env=env)
+        self.H_CL_HY, self.H_CL_HW = (TLAY.build_hybrid(C, E.RHS_C, self.NV, 7, KS.TAB_LEN, BUILD_CL, self.H_CL, self.HYB)
+                                      if self.HYB else (None, None))
+        # GX_GRAD_STREAM = "T:W[:x[:k_min[:tol2]]]" (research, opt-in; unset: nothing below runs): the C_l tangent kernel as gradsolve's two-phase tangent
+        # one launch (gravitax/gpu/streaming.py). Phase 1 is the build above with the blend source, phase 2 the four live states, joined by the linear map
+        # streaming.phase_map; the switch time depends on k only. Layouts as the route chooses them: per-thread; the warp twin (GX_GRAD_KERNEL_LAYOUT=warp,
+        # B <= its BMAX: the B 1 setting); and the hybrid's two roles (GX_GRAD_KERNEL_HYBRID, B <= its BMAX) as two launches, the M slowest modes on the warp pair, the others on
+        # the per-thread pair, one after the other (a concurrent one-launch hybrid of two-phase handles is gradsolve's). No shared-primal twin, no tan_late.
+        self.STREAM, self.OH_STREAM, self.OH_STREAM_W = None, None, None
+        if env.get("GX_GRAD_STREAM"):
+            from gravitax.gpu import streaming as _ST
+            from gradsolve.cuda import onelaunch as _OL
+            if not (not (TAN_KW.get("tan_late") or BUILD_CL_DEF.get("shared_primal") or TLAY.sp_bmin(env=env))):
+                raise NotImplementedError("This configuration is not available in this release.")
+            self.STREAM = _ST.parse_derivative(env["GX_GRAD_STREAM"])      # a source ramp W > 0 is required
+            self.OH_STREAM, _ = _ST.tangent_pair(C, _OL, E, KS, self.NT, BUILD_CL_DEF, self.STREAM)
+            if self.KLAY or self.HYB:
+                wf = (self.KLAY or self.HYB)["warp_field"]
+                # the warp pair takes the per-thread build's tan_check, as the warp twin (TLAY.with_tan_check; gradsolve 0.6.0: without it)
+                self.OH_STREAM_W = TLAY.with_tan_check(
+                    lambda kw: _ST.tangent_pair(C, _OL, E, KS, self.NT, kw, self.STREAM, warp_field=wf)[0], BUILD_CL, TAN_KW)
         self.build_names = {id(self.H_CL): "shared_primal" if BUILD_CL_DEF.get("shared_primal") else "per_thread"}
         if self.H_CL_SP is not None:
             self.build_names[id(self.H_CL_SP)] = "shared_primal_twin"
         if self.H_CL_W is not None:
             self.build_names[id(self.H_CL_W)] = "warp"
+        if self.H_CL_HY is not None:
+            self.build_names[id(self.H_CL_HY)] = "hybrid"
         self.builds = {nm: dict(key=getattr(getattr(h, "gen", None), "key", None), lane=getattr(h, "lane", None),
                                 residual_check=getattr(h, "residual_check_resolved", None))
-                       for nm, h in (("cl_tangent", self.H_CL), ("cl_tangent_warp", self.H_CL_W), ("cl_tangent_sp", self.H_CL_SP))
+                       for nm, h in (("cl_tangent", self.H_CL), ("cl_tangent_warp", self.H_CL_W), ("cl_tangent_sp", self.H_CL_SP),
+                                     ("cl_tangent_hybrid", self.H_CL_HY), ("cl_tangent_hybrid_warp", self.H_CL_HW))
                        if h is not None}
+        if self.H_CL_HY is not None:
+            self.builds["cl_tangent_hybrid"]["options"] = {k: str(v) for k, v in self.HYB.items()}
         self.builds["cl_tangent"]["options"] = {k: str(v) for k, v in BUILD_CL_DEF.items()}
         self.builds_s = time.perf_counter() - t_b
 
@@ -373,7 +437,8 @@ class _Route:
         self.donor = dict(donor)
         self.CHI = jnp.asarray(np.load(E.CHI_FILE))
         self.ST = ST = E.statics(self.donor, self.CHI)
-        assert int(ST["ell_out"]) == ELL_MAX, ST["ell_out"]
+        if not (int(ST["ell_out"]) == ELL_MAX):
+            raise AssertionError(ST["ell_out"])
         self.PJ = PT.post_jvp_lensed(ST)
         self.PJB = None
         if self.LOS_BATCHED:
@@ -384,7 +449,8 @@ class _Route:
             self.PJB.unlensed_jvp.memory = None
         _post = E.make_post(ST)
         self.STAT, self.N_OUT = _post.stat, _post.n_out
-        assert self.N_OUT == ELL_MAX - 1
+        if not (self.N_OUT == ELL_MAX - 1):
+            raise AssertionError
         self.los_jvp_impl = PT.make_los_jvp(self.PJ, self.STAT, self.NT, self.NP, self.DIRS_PER_CALL, PJB=self.PJB)
         self.statics_s = time.perf_counter() - t_s
         if self.LENS_PALLAS:
@@ -392,8 +458,8 @@ class _Route:
             from gravitax.lensing_pallas import stack_tables
             self._LT = dict(ST["lens"], _stack=jax.block_until_ready(stack_tables(ST["lens"])))     # hoisted with the statics
             _LMAX = int(np.asarray(ST["ells_all"])[-1])
-            assert int(ST["lens"]["weights"].shape[0]) % self.LENS_PALLAS[0] == 0, \
-                f"lensing nodes {int(ST['lens']['weights'].shape[0])} not a multiple of the Pallas theta tile {self.LENS_PALLAS[0]}"
+            if not (int(ST["lens"]["weights"].shape[0]) % self.LENS_PALLAS[0] == 0):
+                raise AssertionError(f"lensing nodes {int(ST['lens']['weights'].shape[0])} not a multiple of the Pallas theta tile {self.LENS_PALLAS[0]}")
             _OPTS = dict(TB=self.LENS_PALLAS[0], BB=self.LENS_PALLAS[1], num_warps=self.LENS_PALLAS[2])
             _PASS = self.LENS_PASS
             self._FLB = jax.jit(lambda u, ud, ea, lt: lens_jvp_batched(u, ud, ea, lt, _LMAX, _PASS, _OPTS))
@@ -416,7 +482,8 @@ class _Route:
         dS = take(o[6], 2)
         dS = np.ascontiguousarray(np.transpose(dS.reshape(dS.shape[0], -1, h.nsrc, n), (0, 3, 1, 2)))
         tst = take(o[7], 1)
-        assert len(o) == 8, len(o)
+        if not (len(o) == 8):
+            raise AssertionError(len(o))
         return S, dS, status, tst, n_acc, n_rej
 
     def run_device_layout(self, h, inputs, max_steps, block=128):
@@ -424,7 +491,8 @@ class _Route:
         jnp = self.jnp
         inv = inputs.get("inv")
         o = list(h.run({k: v for k, v in inputs.items() if k != "inv"}, max_steps=max_steps, block=block, raw=True))
-        assert len(o) == 8, len(o)
+        if not (len(o) == 8):
+            raise AssertionError(len(o))
         iv = None if inv is None else jnp.asarray(inv)
         take = (lambda x, ax: x) if iv is None else (lambda x, ax: jnp.take(x, iv, axis=ax))
         n_acc, n_rej, status = (np.asarray(take(jnp.asarray(o[i]), 0)) for i in (1, 2, 3))
@@ -460,6 +528,35 @@ class _Route:
     def cl_kernel(self, pr, kt, B, layout, th=None):
         jnp, E, TLAY, env = self.jnp, self.E, self.TLAY, self.env
         NK = self.NK
+        if self.STREAM is not None:        # GX_GRAD_STREAM: the two-phase tangent launch (streaming.tangent_launch)
+            from gravitax.gpu import streaming as _ST
+            kn = np.asarray(E.K_NODES)
+            kw = dict(nk=NK, nv=self.NV, t0=E.T0, rtol=self.CL_RTOL, atol=self.CL_ATOL, k_nodes=kn)
+            hyb = TLAY.hybrid_launch(B, NK, self.HYB, env=env, k_nodes=lambda: kn) if self.HYB is not None else None
+            if hyb is not None:                                    # the hybrid's two roles: the M slowest modes on the warp pair, the rest per thread
+                if not (self.OH_STREAM_W is not None):
+                    raise AssertionError
+                perm, _, nw = hyb
+                blk_k = TLAY.pt_block(B, env=env)
+                S, dS, cnt = _ST.tangent_launch(self.OH_STREAM, self.STREAM, pr, kt, B, block=blk_k, oh_slow=self.OH_STREAM_W,
+                                                slow_traj=np.asarray(perm)[:nw], block_slow=32, order=perm, **kw)
+                name = "streaming_hybrid_split"
+            elif self.OH_STREAM_W is not None and self.KLAY is not None and B <= self.KLAY["bmax"]:       # the warp twin, as TLAY.choose
+                blk_k = self.KLAY["block"]
+                S, dS, cnt = _ST.tangent_launch(self.OH_STREAM_W, self.STREAM, pr, kt, B, block=blk_k, **kw)
+                name = "streaming_warp"
+            else:                                                  # per thread: the launch order as the default path's (GX_GRAD_KERNEL_ORDER)
+                blk_k = TLAY.pt_block(B, env=env)
+                perm = TLAY.launch_order(B, NK, env=env, k_nodes=lambda: kn)
+                S, dS, cnt = _ST.tangent_launch(self.OH_STREAM, self.STREAM, pr, kt, B, block=blk_k, order=perm, **kw)
+                name = "streaming_two_phase"
+            self.blk((S, dS))
+            st = np.asarray(cnt["status"]).reshape(-1)
+            self._last_counts = cnt
+            info = dict(_status=st, status_nonzero=int((st != 0).sum()), tstatus_flagged=int(np.asarray(cnt["tflagged"]).sum()),
+                        accepted_per_cosmo=float(cnt["n_acc"].sum() / B), rejected_per_cosmo=float(cnt["n_rej"].sum() / B),
+                        kernel_build=name, kernel_block=int(blk_k), stream=self.STREAM.describe())
+            return S, dS, info
         n = B * NK
         group = jnp.repeat(jnp.arange(B, dtype=jnp.int32), NK)
         x = dict(t0=jnp.tile(E.T0, B), t1=jnp.repeat(pr["t_save"][:, -1], NK), rtol=jnp.tile(jnp.asarray(self.CL_RTOL), B),
@@ -471,10 +568,15 @@ class _Route:
         if H is self.H_CL:
             H, blk_k = TLAY.choose_pt(self.H_CL, self.H_CL_SP, self.SP_BMIN, B), TLAY.pt_block(B, env=env)
             perm = TLAY.launch_order(B, NK, env=env, k_nodes=lambda: np.asarray(pr["p"]).reshape(B, NK, -1)[0, :, 0])
+            hyb = (TLAY.hybrid_launch(B, NK, self.HYB, env=env, k_nodes=lambda: np.asarray(pr["p"]).reshape(B, NK, -1)[0, :, 0])
+                   if self.H_CL_HY is not None and layout not in ("host", "devraw") else None)
+            if hyb is not None:                         # at B <= its BMAX: the slow modes first, block = 32 + (nW << 20)
+                H, perm, blk_k = self.H_CL_HY, hyb[0], hyb[1]
             if perm is not None:
                 x["order"] = jnp.asarray(perm)
             if self.TAN_START_ON:
-                assert th is not None, "GX_GRAD_TAN_START: cl_kernel needs the batch's parameters (th)"
+                if not (th is not None):
+                    raise AssertionError("GX_GRAD_TAN_START: cl_kernel needs the batch's parameters (th)")
                 ts = TLAY.tan_start(self.DIRS, np.asarray(th["omega_b_h2"]), np.asarray(th["omega_c_h2"]), NK, env=env)
                 if ts is not None:
                     x["tan_start"] = jnp.asarray(ts)
@@ -494,6 +596,8 @@ class _Route:
                     tstatus_flagged=int(np.isin(np.asarray(tst), (1, 2, 3)).sum()),
                     accepted_per_cosmo=float(np.sum(np.asarray(nacc)) / B), rejected_per_cosmo=float(np.sum(np.asarray(nrej)) / B),
                     kernel_build=self.build_names[id(H)], kernel_block=int(blk_k))
+        if H is self.H_CL_HY and H is not None:
+            info["kernel_hybrid_nw"] = int(blk_k) >> 20
         if self.TAN_START_ON:
             info["tan_start"] = ("given" if "tan_start" in x else "none (-inf)") + f" {TLAY.tan_start_spec(env=env)}"
         return jnp.asarray(S).reshape(B, NK, -1, self.NS), jnp.asarray(dS).reshape(self.NT, B, NK, -1, self.NS), info
@@ -563,24 +667,124 @@ class _Route:
         tm["total_cl"] = t4 - t0
         return tm, (Dl, Dld), kinfo
 
-    def to_arrays(self, Dl, Dld):
-        """{name: (B, n)}, {name: (B, 6, n)} in PARAMS order (the column of an uncomputed direction is not filled)."""
-        Dl, Dld = np.asarray(Dl), np.asarray(Dld)              # (B, 8, n), (NP, B, 8, n)
-        if self.NT == 4:
-            J = np.moveaxis(Dld, 0, 1)[:, list(self.P6_TO_CANON)]
+    def _post_vjp(self):
+        """The post stage's reverse mode on this route's statics (gravitax/gpu/post_vjp.py), built once."""
+        if getattr(self, "_PV", None) is None:
+            from gravitax.gpu.post_vjp import make_post_vjp
+            self._PV = make_post_vjp(self.ST, self.PJB)
+            self._LENS = self.E.make_post(self.ST).lens
+        return self._PV
+
+    def mixed_forward(self, theta, B):
+        """The values of one call and what its gradient needs, by the mixed path: the pre-stage jvp and the tangent kernel as in
+        one_call, then the post stage as values with its transfer functions kept. Returns (Dl (B, 8, N_OUT), residuals), or None
+        when a mode or a tangent has a non-zero status or a value is not finite (the caller then takes one_call's route)."""
+        jnp, PT = self.jnp, self.PT
+        pv = self._post_vjp()
+        m = self.MEM.setdefault(B, dict(post_chunk=self.POST_CHUNK0 if self.POST_CHUNK0 and B > self.POST_CHUNK0 else 0,
+                                        layout=("host" if B >= self.HOST_FROM else self.LAYOUT0), halvings=[]))
+        tm = self.mixed_times = {}                          # stage wall times of the last call (s); synced only with time_stages
+        sync = self.blk if getattr(self, "time_stages", False) else (lambda x: x)
+        t0 = time.perf_counter()
+        th = self.theta_dict(theta)
+        pr, kt = PT.kernel_tangents(th, self.CHI)
+        pr = dict(pr)
+        pr.setdefault("T_cmb", jnp.full_like(pr["tau0"], 2.7255))
+        sync((pr, kt))
+        t1 = time.perf_counter(); tm["pre_jvp"] = t1 - t0
+        S4, dS4, kinfo = self.cl_kernel(pr, kt, B, m["layout"], th)
+        t2 = time.perf_counter(); tm["cl_kernel"] = t2 - t1
+        if np.any(status_lanes(kinfo["_status"], B) != 0) or kinfo["tstatus_flagged"]:
+            return None
+        c = m["post_chunk"] or B
+        parts, Dls = [], []
+        for i in range(0, B, c):
+            s = slice(i, min(B, i + c))
+            U, res = pv.forward(S4[s], {k: v[s] for k, v in pr.items()})
+            L = self._LENS(U[:, 0], U[:, 1], U[:, 2], U[:, 3])
+            Dls.append(jnp.concatenate([U, jnp.stack(L, axis=1)], axis=1)[..., :self.N_OUT])
+            parts.append((s, res, U))
+        Dl = jnp.concatenate(Dls)                           # stays on the device; one scalar comes to the host
+        finite = bool(jnp.all(jnp.isfinite(Dl)))
+        tm["post_value"] = time.perf_counter() - t2
+        if not finite:
+            return None
+        return Dl, dict(B=B, dS4=dS4, kt=kt, A_s=pr["A_s"], parts=parts)
+
+    def mixed_backward(self, R, g):
+        """The gradient of <g, Dl> by the mixed path, g (B, 8, N_OUT) in the route's channel order or {channel: (B, N_OUT)} (built on
+        the device): one reverse pass through the lensing step and the line of sight (post_vjp), contracted with the tangent kernel's
+        source derivatives and the pre-stage tangents. Returns {direction: (B,)} device arrays over DIRS, 'logA' and 'n_s'."""
+        jnp = self.jnp
+        pv = self._post_vjp()
+        tm = getattr(self, "mixed_times", None)
+        tm = {} if tm is None else tm
+        sync = self.blk if getattr(self, "time_stages", False) else (lambda x: x)
+        t0 = time.perf_counter()
+        dev = next(iter(R["dS4"].devices()))               # the residuals' device (inside a host callback JAX's default is the CPU)
+        if isinstance(g, dict):
+            gd = self.jax.device_put(jnp.zeros((R["B"], 8, self.N_OUT), jnp.float64), dev)
+            for c, v in g.items():
+                gd = gd.at[:, c].set(self.jax.device_put(jnp.asarray(v, jnp.float64), dev))
+            g = gd
         else:
-            J5 = np.moveaxis(Dld, 0, 1)
-            J = np.concatenate([J5, np.full(J5[:, :1].shape, np.nan, J5.dtype)], axis=1)
+            g = self.jax.device_put(jnp.asarray(g), dev)
+        Sb, bars = [], []
+        for s, res, U in R["parts"]:
+            a, b = pv.backward(res, g[s], U)
+            Sb.append(a)
+            bars.append(b)
+        Sb = jnp.concatenate(Sb)
+        bars = {k: jnp.concatenate([b[k] for b in bars]) for k in bars[0]}
+        sync((Sb, bars))
+        t1 = time.perf_counter(); tm["post_vjp"] = t1 - t0
+        kt, dS4 = R["kt"], R["dS4"]
+        gb = jnp.einsum("bkts,dbkts->bd", Sb, dS4) + jnp.einsum("bt,dbt->bd", bars["t_save"], kt["t_save_dot"]) \
+            + bars["tau0"][:, None] * kt["tau0_dot"].T + bars["tau_star"][:, None] * kt["tau_star_dot"].T
+        out = {d: gb[:, i] for i, d in enumerate(self.DIRS)}
+        out["logA"] = bars["A_s"] * R["A_s"]
+        out["n_s"] = bars["n_s"]
+        sync(out)
+        tm["contraction"] = time.perf_counter() - t1
+        return out
+
+    def to_arrays(self, Dl, Dld, device=False):
+        """{name: (B, n)}, {name: (B, 6, n)} in PARAMS order (the column of an uncomputed direction is NaN). Host numpy;
+        device=True: JAX arrays on the device of the route's outputs (the same moves, so the same values)."""
+        if device:
+            xp = self.jnp
+            Dl, Dld = xp.asarray(Dl), xp.asarray(Dld)
+        else:
+            xp = np
+            Dl, Dld = np.asarray(Dl), np.asarray(Dld)          # (B, 8, n), (NP, B, 8, n)
+        if self.NT == 4:
+            J = xp.moveaxis(Dld, 0, 1)[:, list(self.P6_TO_CANON)]
+        else:
+            J5 = xp.moveaxis(Dld, 0, 1)
+            J = xp.concatenate([J5, xp.full(J5[:, :1].shape, np.nan, J5.dtype)], axis=1)
         return {n: Dl[:, i] for i, n in enumerate(NAMES)}, {n: J[:, :, i] for i, n in enumerate(NAMES)}
 
 
-def bad_cosmologies(vals, jacs, avail, lanes):
+def nonfinite_rows(vals, jacs, avail):
+    """(B,) bool, host: the cosmologies with a non-finite value or a non-finite computed derivative. Device arrays (JAX) are
+    reduced on the device and one (B,) flag comes to the host."""
     cols = [i for i, a in enumerate(avail) if a]
-    bad = np.asarray(lanes != 0).any(axis=1)
+    if all(isinstance(v, np.ndarray) for v in (*vals.values(), *jacs.values())):
+        bad = np.zeros(next(iter(vals.values())).shape[0], dtype=bool)
+        for n in NAMES:
+            bad |= ~np.all(np.isfinite(vals[n]), axis=1)
+            bad |= ~np.all(np.isfinite(jacs[n][:, cols]), axis=(1, 2))
+        return bad
+    import jax.numpy as jnp
+    bad = jnp.zeros(next(iter(vals.values())).shape[0], dtype=bool)
     for n in NAMES:
-        bad |= ~np.all(np.isfinite(vals[n]), axis=1)
-        bad |= ~np.all(np.isfinite(jacs[n][:, cols]), axis=(1, 2))
-    return bad
+        bad = bad | ~jnp.all(jnp.isfinite(vals[n]), axis=1)
+        bad = bad | ~jnp.all(jnp.isfinite(jacs[n][:, cols]), axis=(1, 2))
+    return np.asarray(bad)
+
+
+def bad_cosmologies(vals, jacs, avail, lanes):
+    return np.asarray(lanes != 0).any(axis=1) | nonfinite_rows(vals, jacs, avail)
 
 
 class GPUDerivatives:
@@ -609,14 +813,14 @@ class GPUDerivatives:
         self.ell = r.ELLS
         self._seen = set()
 
-    def _compute(self, theta, B):
-        """One batched call of the route: the arrays (values (B, n), Jacobians (B, 6, n), host numpy), the status
-        of every ODE lane (B, N_K), the stage times and the kernel info."""
+    def _compute(self, theta, B, device=False):
+        """One batched call of the route: the arrays (values (B, n), Jacobians (B, 6, n); host numpy, or JAX arrays on the
+        device with device=True), the status of every ODE lane (B, N_K, host), the stage times and the kernel info."""
         r = self.route
         cold = B not in self._seen
         t0 = time.perf_counter()
         tm, (Dl, Dld), kinfo = r.one_call(theta, B, cold)
-        vals, jacs = r.to_arrays(Dl, Dld)
+        vals, jacs = r.to_arrays(Dl, Dld, device=True) if device else r.to_arrays(Dl, Dld)
         del Dl, Dld
         tm["wall_api"] = time.perf_counter() - t0
         self._seen.add(B)
@@ -639,38 +843,74 @@ class GPUDerivatives:
                 return dict(values={n: z["v_" + n] for n in NAMES}, jacobian={n: z["j_" + n] for n in NAMES},
                             status_lanes=z["status_lanes"])
 
-    def __call__(self, params, return_all: bool = False) -> dict:
+    def _warm_params(self, B: int) -> dict:
+        """Placeholder inputs for gravitax.gpu_function's jit-path warm-up (reverse._warm_jit_path): the route's donor cosmology
+        repeated B times."""
+        return {k: np.full(int(B), float(v)) for k, v in self.route.donor.items()}
+
+    def _mixed_forward(self, params):
+        """gravitax.gpu_function's gradient path (jax.grad, jax.vjp): (values {key: (B, n)}, residuals) of one call by the mixed
+        path (_Route.mixed_forward), or None when the call needs the route's own handling (a non-zero status, a non-finite value;
+        gpu_function then contracts the Jacobian of __call__)."""
+        r = self.route
+        if r.PJB is None:
+            return None
+        theta, cols = to_theta(params)
+        B = int(theta.shape[0])
+        API._memory_check(self.setting, B, repr(self.setting), "gravitax.gpu_derivatives")
+        n_out = API.outside_box(cols)
+        if n_out:
+            warnings.warn(f"gravitax.gpu_derivatives: {n_out} of {B} cosmologies lie outside the +-2 sigma Planck 2018 box, "
+                          f"the supported range of the {self.setting!r} setting", RuntimeWarning, stacklevel=3)
+        out = r.mixed_forward(theta, B)
+        self._seen.add(B)
+        if out is None:
+            return None
+        Dl, R = out
+        return {k: Dl[:, NAMES.index(n)] for k, n in SPECTRA.items()}, R
+
+    def _mixed_backward(self, R, ct):
+        """{direction: (B,)} (the route's DIRS, 'logA', 'n_s'; device arrays): the gradient of sum over keys of <ct[key], values[key]>."""
+        return self.route.mixed_backward(R, {NAMES.index(SPECTRA[k]): v for k, v in ct.items()})
+
+    def __call__(self, params, return_all: bool = False, device: bool = False) -> dict:
         """params: as gpu_spectra (to_theta). Returns ell, tt, ee, te, bb, pp, d_tt, d_ee, d_te, d_pp, d_bb, directions,
         status, setting and info (assemble_output). return_all=True adds 'all': every array of the route (the
-        8 spectra by name, (B, n), and their Jacobians (B, 6, n) in PARAMS order), the theta in PARAMS order and avail."""
+        8 spectra by name, (B, n), and their Jacobians (B, 6, n) in PARAMS order), the theta in PARAMS order and avail.
+        device=True: the spectra and their derivatives are JAX arrays on the GPU (no copy to the host); the same values as
+        device=False. ell, status, directions and info stay on the host."""
         r = self.route
         theta, cols = to_theta(params)
         B = int(theta.shape[0])
+        API._memory_check(self.setting, B, repr(self.setting), "gravitax.gpu_derivatives")
         n_out = API.outside_box(cols)
         if n_out:
             warnings.warn(f"gravitax.gpu_derivatives: {n_out} of {B} cosmologies lie outside the +-2 sigma Planck 2018 box, "
                           f"the supported range of the {self.setting!r} setting", RuntimeWarning, stacklevel=2)
-        o = self._compute(theta, B)
+        o = self._compute(theta, B, device=True) if device else self._compute(theta, B)
         vals, jacs, lanes, kinfo = o["values"], o["jacobian"], o["status_lanes"], o["kinfo"]
         bad = bad_cosmologies(vals, jacs, r.AVAIL, lanes)
         if bad.any() and self._f64_on:
             idx = np.flatnonzero(bad)
             fb = self._f64_eval({k: v[idx] for k, v in cols.items()})
-            vals = {n: np.array(v) for n, v in vals.items()}        # the route's arrays may be read-only views
-            jacs = {n: np.array(v) for n, v in jacs.items()}
             lanes = np.array(lanes)
-            for n in NAMES:
-                vals[n][idx] = fb["values"][n]
-                jacs[n][idx] = fb["jacobian"][n]
+            if device:                                              # the rows replaced on the device (.at[].set)
+                import jax.numpy as jnp
+                vals = {n: v.at[idx].set(jnp.asarray(fb["values"][n], v.dtype)) for n, v in vals.items()}
+                jacs = {n: v.at[idx].set(jnp.asarray(fb["jacobian"][n], v.dtype)) for n, v in jacs.items()}
+            else:
+                vals = {n: np.array(v) for n, v in vals.items()}    # the route's arrays may be read-only views
+                jacs = {n: np.array(v) for n, v in jacs.items()}
+                for n in NAMES:
+                    vals[n][idx] = fb["values"][n]
+                    jacs[n][idx] = fb["jacobian"][n]
             lanes[idx] = fb["status_lanes"]
             warnings.warn(f"gravitax.gpu_derivatives: {idx.size} of {B} cosmologies were evaluated with the float64 "
                           f"kernel", RuntimeWarning, stacklevel=2)
         elif bad.any():
             warnings.warn(f"gravitax.gpu_derivatives: {int(bad.sum())} of {B} cosmologies have status != 0 (see out['status'])", RuntimeWarning, stacklevel=2)
         status = cosmology_status(lanes)
-        idxa = [i for i, a in enumerate(r.AVAIL) if a]
-        finite = bool(all(np.all(np.isfinite(v)) for v in vals.values())
-                      and all(np.all(np.isfinite(v[:, idxa])) for v in jacs.values()))
+        finite = not bool(nonfinite_rows(vals, jacs, r.AVAIL).any())
         if kinfo["tstatus_flagged"]:
             warnings.warn(f"gravitax.gpu_derivatives: tangent status flagged for {kinfo['tstatus_flagged']} trajectories",
                           RuntimeWarning, stacklevel=2)
@@ -687,15 +927,16 @@ class GPUDerivatives:
         return out
 
 
-def gpu_derivatives(params, setting: str = "default_derivatives", return_all: bool = False) -> dict:
+def gpu_derivatives(params, setting: str = "default_derivatives", return_all: bool = False, device: bool = False) -> dict:
     """Lensed TT, EE, TE, BB D_l [muK^2] and [L(L+1)]^2 C_L^phiphi / 2pi (l = 2..2500) and their derivatives along
     omega_b_h2, omega_c_h2, h, logA = ln(1e10 A_s) and n_s, for a batch of cosmologies on one GPU, at the named derivative
     setting. params: as gpu_spectra (a dict of arrays with the keys omega_b_h2, omega_c_h2, h, n_s, A_s, tau_reion, a list of
     such dicts, or an array (B, 6) in that order). Returns ell, tt, ee, te, bb, pp, d_tt, d_ee, d_te, d_pp, d_bb (B, 5,
-    n_ell), directions, status (B,) (0 = solved), setting and info. One route per process; the first call compiles. See gravitax.gpu_api_grad."""
+    n_ell), directions, status (B,) (0 = solved), setting and info. device=True: the spectra and derivatives stay on the GPU
+    as JAX arrays (the same values). One route per process; the first call compiles. See gravitax.gpu_api_grad."""
     if setting not in _INSTANCES:
         _INSTANCES[setting] = GPUDerivatives(setting)
-    return _INSTANCES[setting](params, return_all=return_all)
+    return _INSTANCES[setting](params, return_all=return_all, **({"device": True} if device else {}))
 
 
 def _f64_main(argv):

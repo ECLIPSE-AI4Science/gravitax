@@ -19,7 +19,8 @@ def _out(with3):
 
 def test_diag_default_unchanged():
     d = ME._diag(_out(False))
-    assert set(d) == {"status1", "status2", "n_acc1", "n_rej1", "n_acc2", "n_rej2", "pattern", "tstatus1", "tstatus2", "stats1", "stats2"}
+    assert set(d) == {"status1", "status2", "n_acc1", "n_rej1", "n_acc2", "n_rej2", "pattern", "tstatus1", "tstatus2", "stats1", "stats2",
+                      "bad1", "bad2"}   # bad1 / bad2: the per-mode window checks
 
 
 def test_diag_and_summary_carry_launch3():
@@ -35,7 +36,7 @@ def test_build_options_rsa_bmin():
     import pytest
     f = ME._kernel_build_options
     assert f({}) is None                                                               # nothing set: the default builds
-    assert "rsa_bmin" not in f({"MNU_KERNEL_RESIDUAL": "off"})                         # no RSA: no new key
+    assert f({"MNU_KERNEL_RESIDUAL": "off"}) is None                                   # not a knob of the C_l route: not read
     assert f({"MNU_KERNEL_RSA": "1"})["rsa_bmin"] == 1                                 # default: every batch
     assert f({"MNU_KERNEL_RSA": "1", "MNU_KERNEL_RSA_BMIN": "16"})["rsa_bmin"] == 16
     for bad in ({"MNU_KERNEL_RSA_BMIN": "16"}, {"MNU_KERNEL_RSA": "1", "MNU_KERNEL_RSA_BMIN": "0"},

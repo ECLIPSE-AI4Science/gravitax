@@ -59,6 +59,8 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from gravitax.utils import leggauss_cached
+
 __all__ = [
     "PAIRS", "gauss_legendre_nodes", "wigner_d_table", "wigner_tables",
     "deflection_stats", "corr_functions", "inverse_transform",
@@ -137,7 +139,7 @@ def wigner_tables(lmax, x, with_cgl=False):
 
 def gauss_legendre_nodes(n, xmin=-1.0):
     """Gauss-Legendre nodes (ascending) and weights on [xmin, 1], Newton-polished."""
-    x, w = np.polynomial.legendre.leggauss(n)
+    x, w = leggauss_cached(n)                # = np.polynomial.legendre.leggauss(n), cached on disk
     for _ in range(3):                       # polish with the Legendre recurrence
         p0, p1 = np.ones_like(x), x.copy()
         for k in range(2, n + 1):

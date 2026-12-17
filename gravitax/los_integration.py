@@ -8,6 +8,8 @@ routines that read those tables back during the line-of-sight integral.
 import os
 import hashlib
 import fcntl
+import shutil
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -37,9 +39,11 @@ BESSEL_TABLE_VERSION = '1'
 #: ``BOLTZMANN_BESSEL_BUILD_WORKERS``; 1 forces a serial loop.
 BESSEL_BUILD_WORKERS_ENV = 'BOLTZMANN_BESSEL_BUILD_WORKERS'
 
-#: Default cap. The build is one ``scipy.special.jv`` call per unique ell over a shared
-#: read-only x-grid, so it scales with cores until it runs out of them; the cap bounds the number of threads.
-BESSEL_BUILD_WORKERS_MAX = 32
+#: Default cap: None = every core this process may run on (its affinity set). The build is one ``scipy.special.jv`` call per
+#: unique ell over a shared read-only x-grid; jv releases the GIL, so it scales about linearly with the number of threads.
+#: Each row is the same call whatever the thread count: the table is bitwise
+#: the same. Set an integer here (or BOLTZMANN_BESSEL_BUILD_WORKERS) to bound the threads.
+BESSEL_BUILD_WORKERS_MAX = None
 
 
 from gravitax._verbose import vprint as _vprint  # noqa: E402
@@ -77,7 +81,12 @@ def _bessel_build_workers():
         except ValueError:
             print(f"  [bessel] WARNING: {BESSEL_BUILD_WORKERS_ENV}={raw!r} is not an integer; "
                   f"using the default.")
-    return max(1, min(BESSEL_BUILD_WORKERS_MAX, os.cpu_count() or 1))
+    try:
+        usable = len(os.sched_getaffinity(0))        # the cores this process may run on (taskset, cgroups, job schedulers)
+    except (AttributeError, OSError):
+        usable = os.cpu_count() or 1                 # macOS and others: no affinity call
+    cap = usable if BESSEL_BUILD_WORKERS_MAX is None else min(int(BESSEL_BUILD_WORKERS_MAX), usable)
+    return max(1, cap)
 
 
 def _map_rows(fn, items, workers):
@@ -194,15 +203,30 @@ def _bessel_cache_key(ells, x_max_bucketed, dx):
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def _bessel_disk_load(cache_key):
-    """Return the 8-tuple from disk, or ``None`` if missing/unreadable."""
+def _bessel_tables_consistent(packed, n_rows=None, n_x=None):
+    """True when an 8-tuple read from disk is whole: four tables of one shape (rows, n_x) matching its own n_x, finite scalars,
+    and, when given, the expected row count and sample count. A partial or corrupt file fails this and counts as missing."""
+    try:
+        x0, inv_dx, nx, jl, jl1, djl, djl1, dx = packed
+        shp = jl.shape
+        if len(shp) != 2 or any(a.shape != shp for a in (jl1, djl, djl1)) or shp[1] != int(nx):
+            return False
+        if not (np.isfinite(x0) and np.isfinite(inv_dx) and np.isfinite(dx)):
+            return False
+        return (n_rows is None or shp[0] == int(n_rows)) and (n_x is None or shp[1] == int(n_x))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _bessel_disk_load(cache_key, n_rows=None, n_x=None):
+    """Return the 8-tuple from disk, or ``None`` if missing, unreadable, partial or inconsistent (_bessel_tables_consistent)."""
     path = _bessel_disk_cache_dir() / f'{cache_key}.npz'
     if not path.exists():
         return None
     # mmap_mode=None (default) reads arrays fully into RAM.
     try:
         with np.load(path) as f:
-            return (
+            packed = (
                 float(f['x0']),
                 float(f['inv_dx']),
                 int(f['n_x']),
@@ -212,17 +236,37 @@ def _bessel_disk_load(cache_key):
                 f['djl1_tab'],
                 float(f['dx']),
             )
-    except (OSError, KeyError, ValueError) as e:
+    except Exception as e:  # noqa: BLE001  (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile: a partial file)
         print(f"  [_bessel_disk_load] WARNING: failed to load cache at "
               f"{path}: {type(e).__name__}: {e}")
         return None
+    if not _bessel_tables_consistent(packed, n_rows, n_x):
+        print(f"  [_bessel_disk_load] WARNING: inconsistent table at {path}; treated as missing")
+        return None
+    return packed
 
 
-def _bessel_disk_save(cache_key, result, ells_compute=None):
+def _bessel_file_valid(path, n_rows=None):
+    """Cheap check (array headers only, memory-mapped) that a cache file is a whole, consistent table."""
+    try:
+        with np.load(path, mmap_mode='r') as f:
+            packed = (float(f['x0']), float(f['inv_dx']), int(f['n_x']), f['jl_tab'], f['jl1_tab'], f['djl_tab'], f['djl1_tab'],
+                      float(f['dx']))
+            return _bessel_tables_consistent(packed, n_rows)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _bessel_disk_save(cache_key, result, ells_compute=None, overwrite=False):
     """Atomic write of an 8-tuple result to ``<cache_dir>/<cache_key>.npz``.
 
-    Uses ``fcntl.flock`` + ``.tmp`` rename so two parallel-worker writes
-    don't corrupt each other.
+    The table goes to a temporary file unique to this writer in the same directory and is moved onto the final name with
+    os.replace, which is atomic on one file system: a reader sees either no file or a whole one, even with several processes (HMC
+    chains, MPI ranks) writing at once. (No fsync: a file damaged by a crash fails the consistency check and counts as missing.)
+    A file lock, where the file system supports one, serialises concurrent writers. overwrite=False keeps an existing file;
+    overwrite='if_invalid' keeps it when it is a whole, consistent table (written meanwhile by another process) and replaces it
+    otherwise; overwrite=True always replaces it. Files get mode 0644. Returns True when it wrote, False when it kept a file.
+    Raises OSError when the directory cannot be written (the caller decides).
 
     If ``ells_compute`` is provided, it is stored in the npz so that the
     superset lookup (``_bessel_disk_load_superset``) can use this file
@@ -232,29 +276,40 @@ def _bessel_disk_save(cache_key, result, ells_compute=None):
     cache_dir = _bessel_disk_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
     final = cache_dir / f'{cache_key}.npz'
-    tmp = cache_dir / f'{cache_key}.tmp'
     lock_path = cache_dir / f'{cache_key}.lock'
+    x0, inv_dx, n_x, jl, jl1, djl, djl1, dx = result
+    save_kwargs = dict(
+        x0=x0, inv_dx=inv_dx, n_x=n_x,
+        jl_tab=jl, jl1_tab=jl1, djl_tab=djl, djl1_tab=djl1,
+        dx=dx,
+    )
+    if ells_compute is not None:
+        save_kwargs['ells_compute'] = np.asarray(ells_compute, dtype=np.int64)
     with open(lock_path, 'w') as fl:
-        fcntl.flock(fl.fileno(), fcntl.LOCK_EX)
-        if final.exists():
-            return
-        x0, inv_dx, n_x, jl, jl1, djl, djl1, dx = result
-        save_kwargs = dict(
-            x0=x0, inv_dx=inv_dx, n_x=n_x,
-            jl_tab=jl, jl1_tab=jl1, djl_tab=djl, djl1_tab=djl1,
-            dx=dx,
-        )
-        if ells_compute is not None:
-            save_kwargs['ells_compute'] = np.asarray(ells_compute, dtype=np.int64)
-        # Pass an open file handle so np.savez doesn't silently append `.npz`
-        # to our `.tmp` path and break the atomic-rename invariant.
-        with open(tmp, 'wb') as fh:
-            np.savez(fh, **save_kwargs)
-        tmp.replace(final)
+        try:
+            fcntl.flock(fl.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass                      # no lock on this file system: the unique temp file and os.replace still keep it whole
+        if final.exists() and (not overwrite or (overwrite == 'if_invalid' and _bessel_file_valid(final, jl.shape[0]))):
+            return False              # kept: a file already there (overwrite='if_invalid': a valid one, e.g. written by another process)
+        fd, tmp = tempfile.mkstemp(prefix=f'.{cache_key}.', suffix='.tmp', dir=str(cache_dir))
+        try:
+            # An open file handle, so np.savez does not append `.npz` to the temporary name.
+            with os.fdopen(fd, 'wb') as fh:
+                np.savez(fh, **save_kwargs)
+            os.chmod(tmp, 0o644)       # mkstemp creates 0600; a cache directory may be shared
+            os.replace(tmp, final)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     try:
         lock_path.unlink()
     except FileNotFoundError:
         pass
+    return True
 
 
 def _bessel_disk_load_superset(ells_compute, x_max_cache, dx):
@@ -299,22 +354,26 @@ def _bessel_disk_load_superset(ells_compute, x_max_cache, dx):
                 if best_x_max is None or file_x_max_cache < best_x_max:
                     best_path = path
                     best_x_max = file_x_max_cache
-        except (OSError, KeyError, ValueError):
+        except Exception:  # noqa: BLE001  (a partial or corrupt file is skipped)
             continue
 
     if best_path is None:
         return None
-    with np.load(best_path, mmap_mode='r') as f:
-        return (
-            float(f['x0']),
-            float(f['inv_dx']),
-            int(f['n_x']),
-            f['jl_tab'],
-            f['jl1_tab'],
-            f['djl_tab'],
-            f['djl1_tab'],
-            float(f['dx']),
-        )
+    try:
+        with np.load(best_path, mmap_mode='r') as f:
+            packed = (
+                float(f['x0']),
+                float(f['inv_dx']),
+                int(f['n_x']),
+                f['jl_tab'],
+                f['jl1_tab'],
+                f['djl_tab'],
+                f['djl1_tab'],
+                float(f['dx']),
+            )
+    except Exception:  # noqa: BLE001  (a file replaced or truncated since the scan)
+        return None
+    return packed if _bessel_tables_consistent(packed, len(target_ells)) else None
 
 
 def _tabulate_jl(ells_compute, x_max, dx, dtype=None):
@@ -388,7 +447,7 @@ def _tabulate_jl(ells_compute, x_max, dx, dtype=None):
     # Disk lookup first. Files always hold double precision, so a narrower dtype is applied after
     # loading. Nothing is written from here; only precompute_bessel_tables creates files.
     _disk_key = _bessel_cache_key(ells_compute, x_top, dx)
-    _loaded = _bessel_disk_load(_disk_key)
+    _loaded = _bessel_disk_load(_disk_key, n_rows=len(ells_compute), n_x=2 + int(np.ceil(x_top / dx)))
     if _loaded is not None:
         _loaded = _cast_tables_to_dtype(_loaded)
         _jl_memo[mem_key] = _loaded
@@ -487,6 +546,73 @@ def _tabulate_jl(ells_compute, x_max, dx, dtype=None):
     packed = _cast_tables_to_dtype(packed)
     _jl_memo[mem_key] = packed
     return packed
+
+
+#: Set to '0' / 'false' to stop the GPU routes from writing the tables they build to the disk cache (tabulate_jl_cached).
+BESSEL_CACHE_WRITE_ENV = 'BOLTZMANN_BESSEL_CACHE_WRITE'
+#: Tables larger than this (bytes) are kept in memory only unless BOLTZMANN_BESSEL_CACHE_WRITE=1 is set: the 'accurate_cmb' table is
+#: about 41 GB, too much to write into a home directory unasked; the derivative (4.6 GB) and forward (2.3 GB) tables stay below it.
+BESSEL_CACHE_WRITE_CAP = 8e9
+LAST_BESSEL_SAVE = {}
+_SAVE_NOTICE = []
+_CAP_NOTICE = []
+
+
+def tabulate_jl_cached(ells_compute, x_max, dx, dtype=None):
+    """_tabulate_jl, and after a build (no valid file on disk) the double-precision table is written to the disk cache, so that the
+    next process loads it instead of rebuilding (the GPU routes: several tens of seconds of scipy per process otherwise).
+
+    The write is atomic (_bessel_disk_save). A file that failed to load (partial or corrupt) is replaced. A directory that cannot be
+    written (read-only home, cluster nodes) leaves the table in memory, prints one notice per process and does not raise.
+    BOLTZMANN_BESSEL_CACHE_WRITE=0 turns the write off; BOLTZMANN_BESSEL_CACHE_DIR moves the cache. A table larger than
+    BESSEL_CACHE_WRITE_CAP (8 GB) is kept in memory only, with one notice, unless BOLTZMANN_BESSEL_CACHE_WRITE=1 is set.
+    A directory without room for the tables (checked before writing) is treated the same way. LAST_BESSEL_SAVE records what
+    happened: written / exists (a valid file appeared meanwhile) / no space / unwritable / disabled / skipped (not a build, or not
+    double precision). Sizes: about 4.6 GB for the derivative route's table, 2.3 GB for the forward route's.
+    """
+    out = _tabulate_jl(ells_compute, x_max, dx, dtype=dtype)
+    LAST_BESSEL_SAVE.clear()
+    if LAST_BESSEL_BUILD.get('source') != 'built' or not (dtype is None or np.dtype(dtype) == np.float64):
+        LAST_BESSEL_SAVE['status'] = 'skipped'
+        return out
+    write = os.environ.get(BESSEL_CACHE_WRITE_ENV, '').strip().lower()
+    if write in ('0', 'false', 'no'):
+        LAST_BESSEL_SAVE['status'] = 'disabled'
+        return out
+    key = _bessel_cache_key(ells_compute, _bucketed_x_max(x_max, dx), dx)
+    path = _bessel_disk_cache_dir() / f'{key}.npz'
+    need = sum(int(np.asarray(a).nbytes) for a in out[3:7])
+    if need > BESSEL_CACHE_WRITE_CAP and write not in ('1', 'true', 'yes'):
+        LAST_BESSEL_SAVE.update(status='over cap', path=str(path), bytes_needed=need, cap=BESSEL_CACHE_WRITE_CAP)
+        if not _CAP_NOTICE:
+            _CAP_NOTICE.append(1)
+            print(f"  [gravitax] the spherical Bessel tables of this setting ({need / 1e9:.1f} GB) are kept in memory and not saved, "
+                  f"since they are larger than {BESSEL_CACHE_WRITE_CAP / 1e9:.0f} GB; set BOLTZMANN_BESSEL_CACHE_WRITE=1 to save them "
+                  f"(BOLTZMANN_BESSEL_CACHE_DIR chooses where), so that later processes load them instead of building them again.")
+        return out
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(path.parent).free
+        if free < 1.05 * need:
+            LAST_BESSEL_SAVE.update(status='no space', path=str(path), bytes_needed=need, bytes_free=free)
+            if not _SAVE_NOTICE:
+                _SAVE_NOTICE.append(1)
+                print(f"  [bessel] not enough space in {path.parent} for the tables ({need / 2**30:.1f} GiB); they are kept in memory and "
+                      f"built again by the next process. Set BOLTZMANN_BESSEL_CACHE_DIR to a directory with room for them.")
+            return out
+        wrote = _bessel_disk_save(key, out, ells_compute=np.asarray(ells_compute), overwrite='if_invalid')
+        LAST_BESSEL_SAVE.update(status='written' if wrote else 'exists', path=str(path), bytes=path.stat().st_size)
+        if wrote:
+            print(f"  [gravitax] saved the spherical Bessel tables ({path.stat().st_size / 1e9:.1f} GB) to {path.parent}, so later "
+                  f"processes load them; set BOLTZMANN_BESSEL_CACHE_DIR to keep them elsewhere, or BOLTZMANN_BESSEL_CACHE_WRITE=0 "
+                  f"to not save them.")
+    except OSError as e:
+        LAST_BESSEL_SAVE.update(status='unwritable', path=str(path), error=f"{type(e).__name__}: {e}")
+        if not _SAVE_NOTICE:
+            _SAVE_NOTICE.append(1)
+            print(f"  [bessel] the tables could not be saved to {path.parent} ({type(e).__name__}); they are kept in memory and "
+                  f"built again by the next process. Set BOLTZMANN_BESSEL_CACHE_DIR to a writable directory to keep them.")
+    return out
 
 
 def precompute_bessel_tables(ells_compute, x_max, dx, *, save=True, dtype=None):

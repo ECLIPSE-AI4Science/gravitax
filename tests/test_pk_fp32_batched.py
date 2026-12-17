@@ -132,10 +132,10 @@ def test_lu_precision_fp32_scoped_to_batched_rodas5(bg_th):
     """fp32 LU applies to the batched Rosenbrock solver."""
     bg, th = bg_th
     # default solver (kvaerno5 + vmap).
-    with pytest.raises(ValueError, match="fp32"):
+    with pytest.raises(ValueError, match="not available in this release"):        # the release's neutral refusal
         compute_pk(bg, th, _P, lu_precision='fp32', **_SMOKE)
     # rodas5p but vmap (per-k independent solves, not the batched LU).
-    with pytest.raises(ValueError, match="fp32"):
+    with pytest.raises(ValueError, match="not available in this release"):
         compute_pk(bg, th, _P, lu_precision='fp32', solver='rodas5p',
                    parallel_mode='vmap', **_SMOKE)
     # an unknown value is rejected too.

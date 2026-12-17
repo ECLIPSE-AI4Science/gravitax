@@ -226,7 +226,8 @@ def dump_kernel_inputs_mg(path, theta_list, amplitudes, *, k_nodes=None, lmaxnr=
     y0, rows = [], []
     for c, o in enumerate(objs):
         bg, g, b = o['bg'], o['pgrid'], arrays['bgv'][c]
-        assert np.allclose(b[6:], KS._BG_TAIL), b
+        if not (np.allclose(b[6:], KS._BG_TAIL)):
+            raise AssertionError(b)
         y0.append(np.asarray(ics(jnp.asarray(k), jnp.asarray(arrays['t0']), bg['grhornomass'], bg['grhob'], bg['grhoc'],
                                  g['grho_rad'], b[6], b[5], b[7], b[8])))
         rows.append(pack_p_mg(KS.pack_p(arrays, c), *amplitudes[c], grid=grid))
@@ -242,5 +243,6 @@ def dump_kernel_inputs_mg(path, theta_list, amplitudes, *, k_nodes=None, lmaxnr=
 # The four kernel builds passed to gradsolve.
 HIER_MG, NVAR_MG, _, rhs_flat_mg, sources_flat_mg, ics_batch_mg = make_flat_cl_mg()          # NVAR 60, P 15
 HIER_PK_MG, NVAR_PK_MG, _, rhs_flat_pk_mg, sources_flat_pk_mg, ics_batch_pk_mg = make_flat_pk_mg()   # NVAR 79, P 15
-assert NVAR_MG == 60 and NVAR_PK_MG == 79 and NP_MG == 15
+if not (NVAR_MG == 60 and NVAR_PK_MG == 79 and NP_MG == 15):
+    raise AssertionError
 MG_SLOTS = tuple(range(len(KS.P_NAMES), NP_MG))   # p slots 7..14: the 8 MG tangent seeds (unit vectors)

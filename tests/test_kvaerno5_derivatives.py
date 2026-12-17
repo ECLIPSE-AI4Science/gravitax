@@ -77,8 +77,8 @@ def test_kvaerno5_derivative_nonzero():
 
 @pytest.mark.slow
 def test_kvaerno5_forward_matches_reference():
-    """The kvaerno5 forward value matches the stored reference at this exact
-    config to rtol<1e-12.
+    """The kvaerno5 forward value matches the stored reference at this exact config to rtol 1e-6 (about 3x the spread between
+    CPUs / JAX versions of this adaptive solve at rtol 1e-4: 5.6e-8 TT, 3.0e-7 EE between two machines).
     """
     ref = np.load(_SENTINEL_REF)
     N_k_ode, N_k_fine, N_tau, rtol, atol = (int(ref['cfg'][0]), int(ref['cfg'][1]),
@@ -90,13 +90,19 @@ def test_kvaerno5_forward_matches_reference():
     bkg = compute_background(pc)
     thermo_hist = compute_thermodynamics(bkg, pc, recomb_data=scaf['recomb_data'],
                                     z_re_fixed=scaf['z_re'])
+    # every knob written out (the 1.1 defaults): the pin moves only when the computation does, not with a default.
+    # Pin regenerated on the 1.1 tree: the earlier pin was 10.8 % (TT) / 13.5 % (EE) away from public
+    # 1.0.1 already; 1.0.1 -> 1.1 changes this computation by 7.2e-7 / 3.3e-6, all from bessel_dx 0.01 -> 0.1 (with it set back,
+    # 1.1 equals 1.0.1 to 4.4e-16; k_fine_mode, chunk_size and max_steps have no effect with these explicit grids). Public 1.0.1
+    # against the June pin: TT 10.8 %, EE 13.5 %, TE 6.9 % of its maximum.
     res = compute_cls(bkg, thermo_hist, pc, k_interp='cubic', k_arr=scaf['k_arr'], k_fine=scaf['k_fine'],
                       tau_out=scaf['tau_out'], bessel_xmax=scaf['bessel_xmax'],
-                      solver='kvaerno5', rtol=rtol, atol=atol)
+                      solver='kvaerno5', rtol=rtol, atol=atol, ell_sampling='mid', k_fine_mode='trapu', bessel_dx=0.1)
     for spec in ('Dl_TT', 'Dl_EE', 'Dl_TE'):
         np.testing.assert_allclose(
-            np.asarray(res[spec]), ref[spec], rtol=1e-12, atol=0,
-            err_msg=f'{spec}: kvaerno5 forward differs from the default-Kvaerno5 reference',
+            np.asarray(res[spec]), ref[spec], rtol=1e-6,
+            atol=(1e-6 * float(np.max(np.abs(ref[spec]))) if spec == 'Dl_TE' else 0),   # TE crosses zero: against its maximum
+            err_msg=f'{spec}: kvaerno5 forward differs from the stored reference',
         )
 
 

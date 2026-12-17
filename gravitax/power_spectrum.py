@@ -13,6 +13,7 @@ import jax.numpy as jnp
 
 from gravitax.perturbations import tabulate_perturbation_inputs
 from gravitax.solvers import _evolve_single_k_transfer, _evolve_batch_k_transfer
+from gravitax.solver_status import _raise_if_failed, _worst_status
 from gravitax.background import conformal_time
 from gravitax.primordial import primordial_pk
 
@@ -90,10 +91,11 @@ def _compute_pk_batched(k_arr_jax, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
                         rsa_threshold=160.0, ufa_threshold=240.0,
                         tca_apply_slip=True, tca_sigmoid_coef=2000.0,
                         drop_polarization=True, de_dynamical=False,
-                        de_model='fluid', chunk_size=16, err_norm='matter'):
+                        de_model='fluid', chunk_size=16, err_norm='matter', return_status=False):
     """Batched shared-step solve: group the k-grid into chunks of `chunk_size` and run
     each chunk through one shared-step `_evolve_batch_k_transfer` loop (via jax.lax.map),
-    then flatten and trim the padding."""
+    then flatten and trim the padding. With return_status=True the status of every k-mode (int32, shape (nk,); the
+    modes of a chunk share one status) follows the three arrays."""
     n = k_arr_jax.shape[0]
     remainder = n % chunk_size
     if remainder > 0:
@@ -114,10 +116,11 @@ def _compute_pk_batched(k_arr_jax, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
             rsa_threshold=rsa_threshold, ufa_threshold=ufa_threshold,
             tca_apply_slip=tca_apply_slip, tca_sigmoid_coef=tca_sigmoid_coef,
             drop_polarization=drop_polarization,
-            de_dynamical=de_dynamical, de_model=de_model, err_norm=err_norm)
+            de_dynamical=de_dynamical, de_model=de_model, err_norm=err_norm, return_status=True)
 
     results = jax.lax.map(_solve_batch, k_batches)  # tuple of (n_batches, chunk_size, ntau)
-    return jax.tree.map(lambda a: a.reshape((-1,) + a.shape[2:])[:n], results)
+    out = jax.tree.map(lambda a: a.reshape((-1,) + a.shape[2:])[:n], results)
+    return out if return_status else out[:-1]
 
 
 def _compute_pk_inner(k_arr_jax, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
@@ -129,14 +132,17 @@ def _compute_pk_inner(k_arr_jax, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
                       tca_apply_slip=True, tca_sigmoid_coef=2000.0,
                       drop_polarization=True, n_ap_steps=None, de_dynamical=False,
                       de_model='fluid', parallel_mode='vmap', chunk_size=16,
-                      err_norm=None, per_k_rtol=None, per_k_atol=None):
+                      err_norm=None, per_k_rtol=None, per_k_atol=None, return_status=False):
     """JIT-compiled inner loop: integrate every k mode and return the raw perturbations.
 
     Returns (delta_c, delta_b, delta_nu) arrays of shape (nk, n_z). delta_nu
     is the massive-neutrino density contrast (zeros when mnu=0); compute_pk
-    uses it to build the nu-inclusive P_m.
+    uses it to build the nu-inclusive P_m. With return_status=True the status of every k-mode follows (int32, shape
+    (nk,): 0 complete, 1 max_steps reached, 2 step size too small, 3 other failure); the arrays of a mode that did not
+    complete are NaN.
 
-    parallel_mode: 'vmap' (default, independent per-k adaptive solves) or
+    parallel_mode: 'map' (independent per-k adaptive solves one after the other; the default for Rodas5P on the CPU),
+    'vmap' (independent per-k adaptive solves, vectorised; the default otherwise) or
     'batched'/'shared_dt' (one shared adaptive step per chunk of `chunk_size`
     k-modes; Rosenbrock (rodas5p) only).
 
@@ -162,7 +168,7 @@ def _compute_pk_inner(k_arr_jax, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
             tca_apply_slip=tca_apply_slip, tca_sigmoid_coef=tca_sigmoid_coef,
             drop_polarization=drop_polarization,
             de_dynamical=de_dynamical, de_model=de_model, chunk_size=chunk_size,
-            err_norm=err_norm)
+            err_norm=err_norm, return_status=return_status)
 
     if err_norm != 'fluid':
         raise ValueError(
@@ -183,18 +189,23 @@ def _compute_pk_inner(k_arr_jax, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
             tca_apply_slip=tca_apply_slip,
             tca_sigmoid_coef=tca_sigmoid_coef,
             drop_polarization=drop_polarization,
-            n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model)
+            n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, return_status=True)
 
     # per_k_rtol/per_k_atol (optional per-k ODE tolerance, built by compute_pk from a
-    # per_k_tol scheme; vmap + kvaerno5 only): each mode is solved at its own tolerance.
-    # When None, the scalar rtol/atol apply to every mode.
+    # per_k_tol scheme): each mode is solved at its own tolerance. When None, the scalar rtol/atol apply to every mode.
+    if parallel_mode == 'map':
+        # The modes one after the other (the default for Rodas5P on the CPU).
+        rt = jnp.full(k_arr_jax.shape, rtol) if per_k_rtol is None else per_k_rtol
+        at = jnp.full(k_arr_jax.shape, atol) if per_k_atol is None else per_k_atol
+        out = jax.lax.map(lambda a: _solve_one_k(*a), (k_arr_jax, rt, at))
+        return out if return_status else out[:-1]
     if per_k_rtol is not None:
-        delta_c_all, delta_b_all, delta_nu_all = jax.vmap(_solve_one_k)(
+        delta_c_all, delta_b_all, delta_nu_all, status = jax.vmap(_solve_one_k)(
             k_arr_jax, per_k_rtol, per_k_atol)
     else:
-        delta_c_all, delta_b_all, delta_nu_all = jax.vmap(
+        delta_c_all, delta_b_all, delta_nu_all, status = jax.vmap(
             lambda k: _solve_one_k(k, rtol, atol))(k_arr_jax)
-    return delta_c_all, delta_b_all, delta_nu_all
+    return (delta_c_all, delta_b_all, delta_nu_all) + ((status,) if return_status else ())
 
 
 _compute_pk_inner_jit = jax.jit(
@@ -202,7 +213,7 @@ _compute_pk_inner_jit = jax.jit(
     static_argnames=(
         'has_massive_nu_pert', 'lmax_pk', 'solver_name', 'max_steps',
         'tca_apply_slip', 'drop_polarization', 'n_ap_steps', 'de_dynamical',
-        'de_model', 'parallel_mode', 'chunk_size', 'err_norm',
+        'de_model', 'parallel_mode', 'chunk_size', 'err_norm', 'return_status',
     ),
 )
 
@@ -231,7 +242,7 @@ _compute_pk_inner_jit_fp32lu = jax.jit(
     static_argnames=(
         'has_massive_nu_pert', 'lmax_pk', 'solver_name', 'max_steps',
         'tca_apply_slip', 'drop_polarization', 'n_ap_steps', 'de_dynamical',
-        'de_model', 'parallel_mode', 'chunk_size', 'err_norm',
+        'de_model', 'parallel_mode', 'chunk_size', 'err_norm', 'return_status',
     ),
 )
 
@@ -283,10 +294,10 @@ DEFAULT_N_K_ODE_PK = 200
 
 
 def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
-               lmax_pk=25, solver=None, rtol=None, atol=None,
-               max_steps=131072, rsa_threshold=160.0, ufa_threshold=240.0,
+               lmax_pk=50, solver=None, rtol=None, atol=None,
+               max_steps=131072, rsa_threshold=1.0e9, ufa_threshold=1.0e9,
                tca_apply_slip=True, tca_sigmoid_coef=2000.0,
-               drop_polarization=True, n_ap_steps=None, nonlinear=False,
+               drop_polarization=False, n_ap_steps=None, nonlinear=False,
                dark_energy_model=None, parallel_mode=None, chunk_size=16,
                err_norm=None, precision=None, per_k_tol=None,
                k_interp='cubic', n_k_ode=None, *, lu_precision='fp64'):
@@ -308,22 +319,22 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
         Number of k points (log-spaced).
     lmax_pk : int or None
         Photon / polarization / massless-neutrino multipole truncation for
-        the P(k) ODE hierarchy. Default 25. Used for P(k) only; compute_cls has its
-        own truncation. None resolves to 25.
+        the P(k) ODE hierarchy. Default 50 (a truncation at 25 leaves a deficit growing to a few 0.1 per cent at
+        k ~ 10 Mpc^-1). Used for P(k) only; compute_cls has its own truncation. None means the default, 50.
     solver : str or None
-        ODE solver name: 'kvaerno5' (default), 'rodas5p' or 'ap_imex'. Default None
-        resolves to 'kvaerno5' unless `precision='performance'` is set (which resolves
-        it to 'rodas5p').
+        ODE solver name: 'rodas5p' (default; gradsolve's adaptive Rodas5P), 'kvaerno5' or 'ap_imex'. Default None
+        resolves to 'rodas5p', also under `precision='performance'`.
     rtol, atol : float or None
         Relative and absolute tolerances for the ODE solver. Default None resolves
-        to 1e-4 / 1e-8 unless `precision='performance'` is set (which resolves both
-        to 1e-4).
+        to 1e-6 / 1e-10 for Rodas5P with `parallel_mode` 'map' or 'vmap' (the default), to 1e-4 / 1e-8
+        otherwise, and to 1e-4 for both under `precision='performance'`.
     max_steps : int
         Maximum number of ODE solver steps.
     rsa_threshold, ufa_threshold : float
         k*tau thresholds above which the radiation streaming approximation and the
-        ultra-relativistic fluid approximation engage. Defaults 160 / 240. Set to a
-        very large value to disable.
+        ultra-relativistic fluid approximation engage. Default 1e9 for both: off, the photon and massless-neutrino
+        hierarchies are integrated to the last output time (the approximations do not change P(k) at the default
+        accuracy and slow the Rodas5P solve). 160 / 240 engage them.
     tca_apply_slip : bool
         If True (default), apply the first-order baryon-photon slip term
         to `vbdot_tc`.
@@ -331,21 +342,21 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
         Sharpness of the tight-coupling to full-hierarchy sigmoid blend
         weight `w_tc = sigmoid(-coef * (k/opacity - 0.005))`. Default 2000.0.
     drop_polarization : bool
-        Default True. Omits the photon polarisation multipoles E_l from the ODE
-        state. Polarisation does not enter the matter sources and is not needed for
-        P(k) or sigma_8. Pass False for the full-polarisation hierarchy.
-        Used by every solver path (kvaerno5 (default), rodas5p including the batched
-        'performance' path, and ap_imex): the keyword is passed to the hierarchy build of each.
+        Default False: the photon polarisation multipoles E_l are part of the ODE state. True omits them; they
+        enter P(k) through the photon quadrupole near recombination, so dropping them shifts the baryon acoustic
+        oscillations by a few 0.1 per cent.
+        Used by every solver path (rodas5p (default) including the batched
+        'performance' path, kvaerno5 and ap_imex): the keyword is passed to the hierarchy build of each.
     n_ap_steps : int, str, or None
         Number of fixed AP-IMEX steps (used only when solver='ap_imex'). Default None
         gives 'cfl' for ap_imex: the step count of each k bucket follows its own CFL
         limit (k*Dtau <~ 0.08 at lmax_pk=25). An int sets one global step count for
         all k; it must satisfy the CFL limit at the largest k.
     parallel_mode : str or None
-        'vmap' (default, independent per-k adaptive solves) or 'batched'/'shared_dt'
-        (one shared adaptive step per chunk of `chunk_size` k-modes; rodas5p only).
-        Default None resolves to 'vmap' unless `precision='performance'` is set
-        (which resolves it to 'batched').
+        'map' (independent per-k adaptive solves one after the other), 'vmap' (the same, vectorised) or
+        'batched'/'shared_dt' (one shared adaptive step per chunk of `chunk_size` k-modes; rodas5p only).
+        Default None resolves to 'map' for Rodas5P on the CPU and to 'vmap' otherwise, unless
+        `precision='performance'` is set (which resolves it to 'batched').
     err_norm : str or None
         Error norm of the batched solve (`parallel_mode='batched'`/`'shared_dt'` only;
         see `solvers._make_batch_err_norm`). Default None resolves to 'matter' when
@@ -359,11 +370,14 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
         preset. Default None: each of those keywords resolves to its own default.
         `'performance'` sets solver='rodas5p', parallel_mode='batched',
         err_norm='matter', rtol=atol=1e-4. (drop_polarization keeps its own
-        default, True.) For the full
+        default, False.) For the full
         performance configuration also build the thermo with
         `compute_thermodynamics(bg, params,
         recomb_split=gravitax.power_spectrum.PK_PERFORMANCE_RECOMB_SPLIT)`
-        (the thermo is built by the caller). An unknown precision string raises
+        (the thermo is built by the caller). Derivatives at this preset are
+        taken with jax (e.g. jax.jacfwd); a finite-difference check of them uses
+        the default precision, because the preset chooses its time steps
+        adaptively at the looser tolerance. An unknown precision string raises
         ValueError.
     per_k_tol : dict or None, optional
         Per-k ODE tolerance schedule: modes with `k > k_split` are solved at a looser
@@ -408,6 +422,12 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
         'T_total'   : (nz, nk) cb (CDM+baryon) transfer functions
         'sigma_8'   : (nz,) array of sigma_8 (from P_k, i.e. cb) at each redshift
         'sigma_8_cb': (nz,) array of sigma_8 from P_cb (== 'sigma_8')
+        'solver_status': float64 scalar. 0.0 when every ODE solve completed, 1.0 when one reached max_steps, 2.0 when the
+                      step size of one became too small, 3.0 for any other solver failure (the worst over the k-modes
+                      and the recombination solve). The perturbations of a mode that did not complete are NaN. Called
+                      directly, the function raises RuntimeError in that case, naming the first failing mode. Under
+                      jax.jit, jax.vmap or a derivative transform it does not raise: the NaN stands and this value
+                      says why.
     """
     _nonlinear_variant(nonlinear, params, k_arr, kmax)   # an unknown model or a short k range is rejected here
     # Precision preset resolution: an explicit non-None keyword wins over the preset value.
@@ -419,13 +439,20 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
         _preset = PK_PRECISION_PRESETS[precision]
     else:
         _preset = {}
-    solver = solver if solver is not None else _preset.get('solver', 'kvaerno5')
+    from gravitax.solvers import resolve_solver_alias
+    solver = solver if solver is not None else _preset.get('solver', 'rodas5p')
+    _is_rodas5p = resolve_solver_alias(solver, stacklevel=4) == 'rodas5p'
     parallel_mode = (parallel_mode if parallel_mode is not None
-                     else _preset.get('parallel_mode', 'vmap'))
+                     else _preset.get('parallel_mode',
+                                      'map' if (_is_rodas5p and jax.default_backend() == 'cpu') else 'vmap'))
     err_norm = (err_norm if err_norm is not None
                else _preset.get('err_norm', 'matter' if parallel_mode in ('batched', 'shared_dt') else 'fluid'))
-    rtol = rtol if rtol is not None else _preset.get('rtol', 1e-4)
-    atol = atol if atol is not None else _preset.get('atol', 1e-8)
+    # Rodas5P, one adaptive solve per k ('map' / 'vmap'): the derivative holds the accepted step sizes fixed, so the
+    # tolerance also sets the accuracy of jax.jacfwd of P(k); 1e-6 / 1e-10 keeps it within about 1e-4 of the converged
+    # derivative at every k.
+    _per_mode_rodas5p = _is_rodas5p and parallel_mode in ('map', 'vmap')
+    rtol = rtol if rtol is not None else _preset.get('rtol', 1e-6 if _per_mode_rodas5p else 1e-4)
+    atol = atol if atol is not None else _preset.get('atol', 1e-10 if _per_mode_rodas5p else 1e-8)
     # drop_polarization is not resolved through the preset (see PK_PRECISION_PRESETS).
 
     # Normalise the solver name.
@@ -433,6 +460,9 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
     solver = resolve_solver_alias(solver)
     if err_norm == 'kweighted':
         _make_batch_err_norm(err_norm, None)      # validates the error-norm name
+
+    if lmax_pk is None:     # None means the default (the hierarchy below would otherwise take its module size, 25)
+        lmax_pk = 50
 
     # fp32 mixed-precision LU (opt-in, batched Rosenbrock P(k) path): the linear solves
     # run in float32 and the state in float64.
@@ -516,13 +546,13 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
         k_solve_jax = jnp.array(k_solve)
 
     # Opt-in per-k ODE tolerance: modes with k > k_split are solved at a looser tolerance
-    # than low-k modes, on the vmap + kvaerno5 path where each mode is an independent
+    # than low-k modes, on the vmap path (Rodas5P or Kvaerno5) where each mode is an independent
     # adaptive solve. Default None: flat scalar rtol/atol.
     per_k_rtol = per_k_atol = None
     if per_k_tol is not None:
-        if solver != 'kvaerno5' or parallel_mode not in (None, 'vmap'):
+        if solver not in ('rodas5p', 'kvaerno5') or parallel_mode not in (None, 'vmap', 'map'):
             raise ValueError(
-                f"per_k_tol applies to solver='kvaerno5' with parallel_mode='vmap' "
+                f"per_k_tol applies to solver='rodas5p' or 'kvaerno5' with parallel_mode='vmap' or 'map' "
                 f"(got solver={solver!r}, parallel_mode={parallel_mode!r}).")
         _missing = {'k_split', 'rtol_lo', 'atol_lo', 'rtol_hi', 'atol_hi'} - set(per_k_tol)
         if _missing:
@@ -602,7 +632,7 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
             tca_sigmoid_coef=tca_sigmoid_coef,
             drop_polarization=drop_polarization,
             n_ap_steps=n_steps, de_dynamical=de_dynamical, de_model=de_model,
-            parallel_mode=parallel_mode, chunk_size=chunk_size, err_norm=err_norm)
+            parallel_mode=parallel_mode, chunk_size=chunk_size, err_norm=err_norm, return_status=True)
 
     # AP-IMEX is fixed-step and CFL-bound (k*Dtau < ~0.08 at lmax_pk=25). 'cfl' sizes the
     # step count of each k bucket from its largest k. The default for ap_imex is 'cfl';
@@ -618,23 +648,31 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
             raise ValueError(f"empty k grid (nk={len(k_arr)}); cannot bucket")
         _vprint(f"  AP-IMEX CFL bucketing: {len(buckets)} bucket(s), "
               f"n_ap_steps {buckets[0][2]}..{buckets[-1][2]}")
-        _dc_parts, _db_parts, _dn_parts = [], [], []
+        _dc_parts, _db_parts, _dn_parts, _st_parts = [], [], [], []
         for lo, hi, n_b in buckets:
-            dc, db, dn = _run_inner(jnp.asarray(k_arr[lo:hi]), n_b)
+            dc, db, dn, st = _run_inner(jnp.asarray(k_arr[lo:hi]), n_b)
             _dc_parts.append(dc)
             _db_parts.append(db)
             _dn_parts.append(dn)
+            _st_parts.append(st)
         # buckets are contiguous ascending index ranges => concat reproduces k-order
         delta_c_all = jnp.concatenate(_dc_parts, axis=0)
         delta_b_all = jnp.concatenate(_db_parts, axis=0)
         delta_nu_all = jnp.concatenate(_dn_parts, axis=0)
+        _ode_status = jnp.concatenate(_st_parts, axis=0)
     else:
-        delta_c_all, delta_b_all, delta_nu_all = _run_inner(
+        delta_c_all, delta_b_all, delta_nu_all, _ode_status = _run_inner(
             k_solve_jax, _nsteps, per_k_rtol, per_k_atol)
     if not _is_tracing:
         delta_c_all.block_until_ready()
     t1 = _time.time()
     _vprint(f"  Done in {t1 - t0:.1f}s")
+    # Status of the ODE solves, one code per k-mode (0 complete, 1 max_steps reached, 2 step size too small, 3 other
+    # failure); the perturbations of a mode that did not complete are NaN. Called directly (concrete status) this
+    # raises; under jax.jit, jax.vmap or a derivative transform the NaN stands and 'solver_status' says why.
+    _raise_if_failed(_ode_status, k=k_solve_jax if _ode_status.shape == k_solve_jax.shape else None,
+                     tracing=_is_tracing)
+    _solver_status = jnp.maximum(_worst_status(_ode_status), _worst_status(thermo.get('solver_status', 0.0)))
 
     # cheb: interpolate the transfer from the Chebyshev solve grid onto the output grid
     # k_arr (barycentric, linear in the deltas, so differentiable; the endpoints are node
@@ -753,6 +791,7 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
             'T_total': T_total_arr,
             'sigma_8': sigma8_arr,
             'sigma_8_cb': sigma8_cb_arr,
+            'solver_status': _solver_status,
         }
         _variant = _nonlinear_variant(nonlinear, params)
         if _variant is not None:
@@ -831,6 +870,7 @@ def compute_pk(bg, thermo, params, z_arr=None, kmax=10.0, nk=500, k_arr=None,
         'T_total': T_total_arr,
         'sigma_8': sigma8_arr,
         'sigma_8_cb': sigma8_cb_arr,
+        'solver_status': np.asarray(_solver_status, dtype=np.float64),
     }
     _variant = _nonlinear_variant(nonlinear, params)
     if _variant is not None:
@@ -974,8 +1014,10 @@ def compute_pk_batched(params_list, z_arr=None, kmax=10.0, nk=500, k_arr=None, *
     -------
     dict with the same keys `compute_pk` returns, with a leading batch axis on
     every per-cosmology array: 'P_k'/'P_cb'/'P_m' (B, nz, nk),
-    'T_cdm'/'T_b'/'T_total' (B, nz, nk), 'sigma_8'/'sigma_8_cb' (B, nz), plus the
-    shared 'k' (nk,) and 'z' (nz,) as numpy arrays (not batched).
+    'T_cdm'/'T_b'/'T_total' (B, nz, nk), 'sigma_8'/'sigma_8_cb' (B, nz), 'solver_status' (B,)
+    (0.0 complete, 1.0 max_steps reached, 2.0 step size too small, 3.0 other solver failure, per cosmology), plus the
+    shared 'k' (nk,) and 'z' (nz,) as numpy arrays (not batched). This function never raises on a failed solve: the
+    arrays of a cosmology with a status other than 0.0 are NaN.
 
     Notes
     -----
@@ -1053,9 +1095,12 @@ def _selfcheck_batched(nk=8, kmax=0.3, lmax_pk=11, verbose=True):
     bat = compute_pk_batched(cosmos, kmax=kmax, nk=nk, lmax_pk=lmax_pk)
 
     # The shared grid must be the grid the solve used.
-    assert np.array_equal(bat['k'], seq[0]['k']), 'shared k grid differs from the compute_pk k grid'
-    assert np.array_equal(bat['z'], seq[0]['z']), 'shared z grid differs from the compute_pk z grid'
-    assert np.asarray(bat['P_k']).shape == (len(cosmos),) + np.asarray(seq[0]['P_k']).shape
+    if not (np.array_equal(bat['k'], seq[0]['k'])):
+        raise AssertionError('shared k grid differs from the compute_pk k grid')
+    if not (np.array_equal(bat['z'], seq[0]['z'])):
+        raise AssertionError('shared z grid differs from the compute_pk z grid')
+    if not (np.asarray(bat['P_k']).shape == (len(cosmos),) + np.asarray(seq[0]['P_k']).shape):
+        raise AssertionError
 
     # Tolerance on the relative difference of P(k).
     tol = 1e-3
@@ -1070,15 +1115,18 @@ def _selfcheck_batched(nk=8, kmax=0.3, lmax_pk=11, verbose=True):
         if verbose:
             print(f'  cosmology {i}: max |dP/P| batched-vs-sequential = {rel:.3e}   '
                   f'sigma_8 {s_b:.6f} vs {s_s:.6f}')
-        assert rel < tol, f'cosmology {i}: batched vs sequential {rel:.3e} >= {tol}'
-        assert abs(s_b - s_s) / s_s < tol
-        assert np.all(np.isfinite(a)), f'cosmology {i}: batched P(k) check failed'
+        if not (rel < tol):
+            raise AssertionError(f'cosmology {i}: batched vs sequential {rel:.3e} >= {tol}')
+        if not (abs(s_b - s_s) / s_s < tol):
+            raise AssertionError
+        if not (np.all(np.isfinite(a))):
+            raise AssertionError(f'cosmology {i}: batched P(k) check failed')
 
     # Row alignment: batch row i must match cosmology i and not cosmology j.
     cross = float(np.max(np.abs(np.asarray(bat['P_k'][0]) - np.asarray(seq[1]['P_k']))
                          / np.abs(np.asarray(seq[1]['P_k']))))
-    assert cross > 100 * worst, (
-        f'batch rows are not distinguishable: row0-vs-cosmo1 {cross:.3e} is not '
+    if not (cross > 100 * worst):
+        raise AssertionError(f'batch rows are not distinguishable: row0-vs-cosmo1 {cross:.3e} is not '
         f'clearly larger than row0-vs-cosmo0 {worst:.3e}')
     if verbose:
         print(f'  row-alignment cross-check: row0 vs cosmology 1 = {cross:.3e} '

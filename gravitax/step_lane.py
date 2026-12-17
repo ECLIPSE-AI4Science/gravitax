@@ -58,8 +58,10 @@ class StepOptions:
     rsa_reio_sign: float = R.RSA_REIO_SIGN
 
     def __post_init__(self):
-        assert self.psi_switch in ("phase", "norm"), self.psi_switch
-        assert self.rsa_reio_sign in (-1.0, 1.0), self.rsa_reio_sign
+        if not (self.psi_switch in ("phase", "norm")):
+            raise AssertionError(self.psi_switch)
+        if not (self.rsa_reio_sign in (-1.0, 1.0)):
+            raise AssertionError(self.rsa_reio_sign)
 
     @property
     def is_base(self):

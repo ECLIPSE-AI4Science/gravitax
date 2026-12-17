@@ -1,20 +1,21 @@
 # Examples
 
 Quick-start scripts for GRAVITAX, a differentiable Einstein-Boltzmann code. Each is
-self-contained and runnable from the repo root after `pip install -e .`; examples 01 and 02 also need matplotlib
-(`pip install matplotlib`) for their plots:
+self-contained and runnable from the repo root after `pip install -e .`:
 
 ```bash
 python examples/01_cmb_power_spectra.py
 python examples/02_matter_power_and_sigma8.py
 python examples/03_differentiable_gradient.py
+python examples/04_hmc_numpyro.py          # needs: pip install numpyro
 ```
 
 | script | shows |
 |---|---|
 | `01_cmb_power_spectra.py` | High-level API: unlensed + lensed TT/EE/TE/BB via `set_params`/`get_results` |
 | `02_matter_power_and_sigma8.py` | `compute_pk` + `sigma8` (matter power spectrum, σ₈) |
-| `03_differentiable_gradient.py` | ∂C_ℓ/∂θ by automatic differentiation on fixed grids, checked against finite differences |
+| `03_differentiable_gradient.py` | exact ∂C_ℓ/∂θ by automatic differentiation, checked against finite differences |
+| `04_hmc_numpyro.py` | Hamiltonian Monte Carlo (NumPyro's NUTS) on a small CMB likelihood, with `jax.grad` through `gravitax.grad_via_jacfwd` |
 
 ## Notebooks
 

@@ -1,4 +1,5 @@
-"""High-k Weyl potential for the Limber C_L^phiphi (opt-in).
+"""High-k Weyl potential for the Limber C_L^phiphi. The GPU setting accurate_cmb uses it; the other settings take the Weyl
+source from the C_l sources.
 
 Two pieces, both pure JAX (differentiable):
 
@@ -57,9 +58,11 @@ def hi_interp_matrix(k_nodes, spec, k_grid):
     assembly._cheb_panel_nodes(spec)) to k_grid; applied to delta / k^2 (linear, static)."""
     from gravitax.assembly import _panel_barycentric_interp1d, _cheb_panel_nodes
     kn = np.asarray(k_nodes, dtype=np.float64)
-    assert np.allclose(kn, _cheb_panel_nodes(spec), rtol=1e-13, atol=0), "k_nodes are not the nodes of spec"
+    if not (np.allclose(kn, _cheb_panel_nodes(spec), rtol=1e-13, atol=0)):
+        raise AssertionError("k_nodes are not the nodes of spec")
     kg = np.asarray(k_grid, dtype=np.float64)
-    assert kg[0] >= kn[0] * (1 - 1e-12) and kg[-1] <= kn[-1] * (1 + 1e-12), "the grid leaves the node range"
+    if not (kg[0] >= kn[0] * (1 - 1e-12) and kg[-1] <= kn[-1] * (1 + 1e-12)):
+        raise AssertionError("the grid leaves the node range")
     M = _panel_barycentric_interp1d(jnp.log(jnp.asarray(kg)), jnp.log(jnp.asarray(kn)), jnp.eye(kn.size), spec=spec)
     return np.asarray(M)
 
@@ -87,6 +90,7 @@ def cl_pp_limber_split(sources_weyl, k_arr, tau_out, tau0, tau_star, ells, A_s, 
     k_hi_grid (n_g,), weyl_hi (n_g, n_t): the high-k table on the same saves (weyl_hi_table); k_sw: the switch
     (static float, k_hi_grid[0] == k_sw). k_max = k_hi_grid[-1]. l_batch: None = vmap over ells
     (as `_compute_cl_pp_limber_jax`); an int = lax.map in batches of that many multipoles."""
+    from gravitax.assembly import _limber_cut_panel, _weyl_at_last_k
     chi_ls = tau0 - tau_star
     chi_arr = tau0 - tau_out
     k_sw = float(k_sw)
@@ -109,7 +113,13 @@ def cl_pp_limber_split(sources_weyl, k_arr, tau_out, tau0, tau_star, ells, A_s, 
         mask = m_lo | m_hi
         P_R = primordial_pk(A_s, n_s, k_pivot, n_run, jnp.where(k_q > 1e-30, k_q, 1.0))
         integrand = jnp.where(mask, chi_arr * P_R * (weyl * W) ** 2, 0.0)
-        return jnp.pi / (2.0 * L_half ** 3) * jnp.trapezoid(integrand[::-1], chi_arr[::-1])
+        chi_up, integ_up = chi_arr[::-1], integrand[::-1]
+        # lower limit at the exact cut k_max, as _compute_cl_pp_limber_jax (continuous in tau0)
+        tau_cut = jnp.clip(tau0 - L_half / kg[-1], tau_out[0], tau_out[-1])
+        weyl_cut = _weyl_at_last_k(tau_cut, tau_out, weyl_hi[-1])     # interp2d at (lnk_hi[-1], tau_cut), to round-off
+        total = jnp.trapezoid(integ_up, chi_up) + _limber_cut_panel(
+            chi_up, integ_up, mask[::-1], L_half / kg[-1], weyl_cut, chi_ls, primordial_pk(A_s, n_s, k_pivot, n_run, kg[-1]))
+        return jnp.pi / (2.0 * L_half ** 3) * total
 
     if l_batch is None:
         return jax.vmap(_one)(ells)

@@ -16,8 +16,10 @@ apply(out_dir) sets module attributes of gravitax.gpu.e2e_kernel and gravitax.as
                                E2E_KFINE_FILE must end at E2E_KTOP.
   E2E_KMID                     'EDGE:N1:N2': split the k panel [8e-3, 0.5] into [8e-3, EDGE] with N1 nodes and
                                [EDGE, 0.5] with N2 nodes; written to out_dir/tols_kmid.npz.
-  E2E_HIGHL_TOL_FACTOR (0.1)   factor on the per-node C_l tolerances passed to make_kernel (recorded in the returned dict
-                               and in out_dir/highl_setting.txt)
+  E2E_HIGHL_TOL_FACTOR         factor on the per-node C_l tolerances for a driver of your own (default PRESET_TOL_FACTOR,
+                               else 0.1): apply() returns it as 'tol_factor' and writes it to out_dir/highl_setting.txt, and the
+                               driver scales the tolerances by it. gravitax.gpu_spectra reads it only with massive neutrinos
+                               (accurate_massive_cmb.env); without them it applies GX_TOL_FACTOR or the preset's tolerance factor.
 The remaining settings come from the environment file highl5000.env: the fine-k grid, the line-of-sight distances, the
 lensing headroom and, for nonlinear lensing, E2E_PP_WEYL=pk with E2E_PP_NONLIN=hmcode2020.
 
@@ -66,23 +68,31 @@ def _kmid(out_dir, E, A):
     edge, n1, n2 = spec.split(":")
     edge, n1, n2 = float(edge), int(n1), int(n2)
     import jax.numpy as jnp
-    assert E.K_INTERP == "cheb_panels" and E.N_K == 149, (E.K_INTERP, E.N_K)
-    assert getattr(E, "MNU", 0.0) == 0, "This configuration is not available in this release."
+    if not (E.K_INTERP == "cheb_panels" and E.N_K == 149):
+        raise AssertionError((E.K_INTERP, E.N_K))
+    if not (getattr(E, "MNU", 0.0) == 0):
+        raise NotImplementedError("This configuration is not available in this release.")
     edges, ns = A.CHEB_PANELS_DEFAULT
-    assert tuple(edges) == (1e-5, 1e-4, 7e-4, 8e-3, 0.5) and tuple(ns) == (8, 16, 40, 88), (edges, ns)
-    assert 8e-3 < edge < 0.5 and n1 >= 3 and n2 >= 3, spec
+    if not (tuple(edges) == (1e-5, 1e-4, 7e-4, 8e-3, 0.5) and tuple(ns) == (8, 16, 40, 88)):
+        raise AssertionError((edges, ns))
+    if not (8e-3 < edge < 0.5 and n1 >= 3 and n2 >= 3):
+        raise AssertionError(spec)
     base = os.path.realpath(E.TOLS_FILE)
     pj, want = _preset_tols_sha(os.environ.get("PRESET_DIR"))
-    assert _sha(base) == want, f"E2E_KMID: base tolerance file {base} does not match the record in {pj}."
+    if not (_sha(base) == want):
+        raise AssertionError(f"E2E_KMID: base tolerance file {base} does not match the record in {pj}.")
     k149 = np.asarray(E.K_NODES)
     tv = {k: np.asarray(v) for k, v in np.load(base).items()}
-    assert np.allclose(tv["k"], k149, rtol=1e-12, atol=0), base
+    if not (np.allclose(tv["k"], k149, rtol=1e-12, atol=0)):
+        raise AssertionError(base)
     hi149 = k149 > 0.045
-    assert np.all(tv["rtol"][hi149] == tv["rtol"][-1]) and np.all(tv["atol"][hi149] == tv["atol"][-1]), "This configuration is not available in this release."
+    if not (np.all(tv["rtol"][hi149] == tv["rtol"][-1]) and np.all(tv["atol"][hi149] == tv["atol"][-1])):
+        raise ValueError("This configuration is not available in this release.")
     A.CHEB_PANELS_DEFAULT = ((1e-5, 1e-4, 7e-4, 8e-3, edge, 0.5), (8, 16, 40, n1, n2))
     kn = A._cheb_panel_nodes()
     keep = 8 + 16 + 40 - 2
-    assert np.array_equal(kn[:keep], k149[:keep]) and kn[keep - 1] == k149[keep - 1], "This configuration is not available in this release."
+    if not (np.array_equal(kn[:keep], k149[:keep]) and kn[keep - 1] == k149[keep - 1]):
+        raise ValueError("This configuration is not available in this release.")
     lk = np.log(k149)
     rt = np.exp(np.interp(np.log(kn), lk, np.log(tv["rtol"])))
     at = np.exp(np.interp(np.log(kn), lk, np.log(tv["atol"])))
@@ -105,25 +115,32 @@ def _ktop(out_dir, E, A, kmid=None):
     top, n = os.environ.get("E2E_KTOP"), os.environ.get("E2E_KTOP_N")
     if not top and not n:
         return None
-    assert top and n, "E2E_KTOP and E2E_KTOP_N go together"
+    if not (top and n):
+        raise AssertionError("E2E_KTOP and E2E_KTOP_N go together")
     top, n = float(top), int(n)
     import jax.numpy as jnp
     n0 = int(E.N_K)                                   # 149, or the E2E_KMID count
-    assert E.K_INTERP == "cheb_panels" and (n0 == 149 or kmid), (E.K_INTERP, E.N_K)
-    assert getattr(E, "MNU", 0.0) == 0, "This configuration is not available in this release."
+    if not (E.K_INTERP == "cheb_panels" and (n0 == 149 or kmid)):
+        raise AssertionError((E.K_INTERP, E.N_K))
+    if not (getattr(E, "MNU", 0.0) == 0):
+        raise NotImplementedError("This configuration is not available in this release.")
     edges, ns = A.CHEB_PANELS_DEFAULT
-    assert float(edges[-1]) == 0.5 and top > 0.5 and n >= 3, (edges, top, n)
+    if not (float(edges[-1]) == 0.5 and top > 0.5 and n >= 3):
+        raise AssertionError((edges, top, n))
     base = os.path.realpath(E.TOLS_FILE)
     A.CHEB_PANELS_DEFAULT = (tuple(edges) + (top,), tuple(ns) + (n,))
     kn = A._cheb_panel_nodes()
     k149 = np.asarray(E.K_NODES)
-    assert np.array_equal(kn[:n0], k149), "This configuration is not available in this release."
+    if not (np.array_equal(kn[:n0], k149)):
+        raise ValueError("This configuration is not available in this release.")
     E.K_NODES = jnp.asarray(kn); E.N_K = int(kn.shape[0])
     E.T0 = jnp.maximum(jnp.minimum(0.001 / E.K_NODES, 0.1), 1e-5)             # start-time rule of the kernel module
     tv = {k: np.asarray(v) for k, v in np.load(base).items()}
-    assert np.allclose(tv["k"], k149, rtol=1e-12, atol=0), base
+    if not (np.allclose(tv["k"], k149, rtol=1e-12, atol=0)):
+        raise AssertionError(base)
     hi = k149 > 0.045
-    assert np.all(tv["rtol"][hi] == tv["rtol"][-1]) and np.all(tv["atol"][hi] == tv["atol"][-1]), "This configuration is not available in this release."
+    if not (np.all(tv["rtol"][hi] == tv["rtol"][-1]) and np.all(tv["atol"][hi] == tv["atol"][-1])):
+        raise ValueError("This configuration is not available in this release.")
     m = E.N_K - n0
     os.makedirs(out_dir, exist_ok=True)
     tf = os.path.join(out_dir, "tols_ktop.npz")
@@ -132,18 +149,35 @@ def _ktop(out_dir, E, A, kmid=None):
              rule=np.asarray(str(tv["rule"]) + f"; + panel [0.5, {top:g}] x {n} at the rule's k > 0.045 value"))
     E.TOLS_FILE = tf
     kf = np.load(E.KF_FILE) if E.KF_FILE else None
-    assert kf is not None and abs(kf[-1] / top - 1) < 1e-12, \
-        f"E2E_KFINE_FILE must end at E2E_KTOP={top:g}; got {None if kf is None else kf[-1]}"
+    if not (kf is not None and abs(kf[-1] / top - 1) < 1e-12):
+        raise AssertionError(f"E2E_KFINE_FILE must end at E2E_KTOP={top:g}; got {None if kf is None else kf[-1]}")
     # the base tolerance file must match the settings record, and the new file extends it unchanged
     pj, want = _preset_tols_sha(os.environ.get("PRESET_DIR"))
-    assert kmid or _sha(base) == want, f"E2E_KTOP: base tolerance file {base} does not match the record in {pj}."
+    if not (kmid or _sha(base) == want):
+        raise AssertionError(f"E2E_KTOP: base tolerance file {base} does not match the record in {pj}.")
     t = np.load(tf)
-    assert np.allclose(t["k"][:n0], tv["k"], rtol=1e-12, atol=0) and np.array_equal(t["rtol"][:n0], tv["rtol"]) \
-        and np.array_equal(t["atol"][:n0], tv["atol"]), "This configuration is not available in this release."
-    assert np.all(t["rtol"][n0:] == tv["rtol"][-1]) and np.all(t["atol"][n0:] == tv["atol"][-1]), "This configuration is not available in this release."
+    if not (np.allclose(t["k"][:n0], tv["k"], rtol=1e-12, atol=0) and np.array_equal(t["rtol"][:n0], tv["rtol"]) \
+        and np.array_equal(t["atol"][:n0], tv["atol"])):
+        raise ValueError("This configuration is not available in this release.")
+    if not (np.all(t["rtol"][n0:] == tv["rtol"][-1]) and np.all(t["atol"][n0:] == tv["atol"][-1])):
+        raise ValueError("This configuration is not available in this release.")
     E.LABEL = E.LABEL + f"; E2E_KTOP={top:g} E2E_KTOP_N={n} ({E.N_K} k nodes, fine k {kf.size} to {top:g})"
     return dict(ktop=top, ktop_n=n, n_k=E.N_K, new_nodes=m, tols_file=tf, base_tols_file=base, base_tols_sha256=_sha(base),
                 n_kf=int(kf.size), kfine=E.KF_FILE)
+
+
+def apply_kmid(out_dir):
+    """E2E_KMID for a setting without E2E_HIGHL: the same split of the k panel [8e-3, 0.5] that apply() makes (see _kmid), for
+    the l <= 2500 route. Call it after 'import gravitax.gpu.e2e_kernel' and before statics / pre / make_kernel / make_post (and
+    before gravitax.gpu.pre_tangents is imported). Returns the record dict, or None when E2E_KMID is unset. With E2E_HIGHL=1,
+    apply() makes the split; calling this then raises."""
+    if not os.environ.get("E2E_KMID"):
+        return None
+    if enabled():
+        raise ValueError("apply_kmid: with E2E_HIGHL=1, highl.apply applies E2E_KMID")
+    from gravitax import assembly as A
+    import gravitax.gpu.e2e_kernel as E
+    return _kmid(out_dir, E, A)
 
 
 def apply(out_dir):
@@ -158,9 +192,12 @@ def apply(out_dir):
     spline = os.environ.get("E2E_HIGHL_SPLINE") or "cubic2"
     kext = float(os.environ.get("E2E_HIGHL_KEXT") or 5.0)
     fac = float(os.environ.get("E2E_HIGHL_TOL_FACTOR") or os.environ.get("PRESET_TOL_FACTOR") or 0.1)
-    assert E.LENSED and E.PP_LIMBER, "E2E_HIGHL requires lensed spectra and the Limber C_L^pp (source the settings file)."
-    assert int(os.environ.get("E2E_LENS_HEADROOM") or 0) >= 1500, "E2E_HIGHL requires E2E_LENS_HEADROOM >= 1500."
-    assert spline in ("none", "cubic", "cubic2"), spline
+    if not (E.LENSED and E.PP_LIMBER):
+        raise AssertionError("E2E_HIGHL requires lensed spectra and the Limber C_L^pp (source the settings file).")
+    if not (int(os.environ.get("E2E_LENS_HEADROOM") or 0) >= 1500):
+        raise AssertionError("E2E_HIGHL requires E2E_LENS_HEADROOM >= 1500.")
+    if not (spline in ("none", "cubic", "cubic2")):
+        raise AssertionError(spline)
     E.ELL_MAX = ell
     E.BASE["ell_max"] = ell
     if spline != "none":

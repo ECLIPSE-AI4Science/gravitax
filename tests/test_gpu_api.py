@@ -4,6 +4,7 @@ import filecmp
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -16,15 +17,15 @@ PKG = Path(G.__file__).resolve().parent / "data" / "gpu_settings"
 
 
 def test_named_settings_available():
-    assert G.available_settings() == ("default", "balanced", "analysis", "accurate_cmb")     # what gpu_spectra runs
+    assert G.available_settings() == ("default", "balanced", "accurate", "analysis", "accurate_cmb")     # what gpu_spectra runs
     files = G._setting_files()
-    for n in ("default", "balanced", "analysis", "default_derivatives", "default_pk_derivatives", "accurate_cmb"):
+    for n in ("default", "balanced", "accurate", "analysis", "default_derivatives", "default_pk_derivatives", "accurate_cmb"):
         assert n in files
 
 
-@pytest.mark.parametrize("name", [s for s in G._setting_files() if s not in ("default", "balanced", "analysis", "accurate_cmb")])
+@pytest.mark.parametrize("name", [s for s in G._setting_files() if s not in G.SPECTRA_SETTINGS])
 def test_spectra_refuse_settings_they_do_not_run(name):
-    """gpu_spectra runs at its four settings; every other settings name raises before anything is applied."""
+    """gpu_spectra runs at its five settings; every other settings name raises before anything is applied."""
     with pytest.raises(ValueError, match="not available in this release"):
         G.GPUSpectra(name)
     with pytest.raises(ValueError, match="not available in this release"):
@@ -42,9 +43,12 @@ def test_apply_setting_clears_user_route_variables():
     assert out.stdout.split()[-3:] == ["None", "None", "/kept"]
 
 
-def test_analysis_is_preset_env_alone():
+def test_analysis_is_preset_env_with_its_post_chunk():
+    """'analysis' = the base preset plus settings/analysis.env, which sets only the post stage's chunk (128 cosmologies)."""
     env = G.setting_environment("analysis")
     assert env["E2E_ELL_SAMPLING"] == "seg_6_12_20_h30s3" and "GX_TOL_FACTOR" not in env
+    assert env["GX_POST_CHUNK"] == "128"
+    assert G._setting_files().count("analysis") == 1
 
 
 def test_unknown_setting_refused():
@@ -133,7 +137,7 @@ def test_apply_setting_rereads_import_time_variables(monkeypatch):
 def test_no_gpu_engine_raises_for_every_setting(monkeypatch):
     """Checks the error raised when gradsolve or its CUDA module is absent."""
     monkeypatch.setattr(G, "engine_has_float32", lambda: None)
-    for name in ("default", "balanced", "analysis"):
+    for name in ("default", "balanced", "accurate", "analysis"):
         with pytest.raises(RuntimeError, match="no GPU engine found"):
             G.resolve_setting(name)
 
@@ -144,6 +148,7 @@ ARRAYS = ("tt", "ee", "te", "bb", "pp", "tt_unlensed", "ee_unlensed", "te_unlens
 def _fake_spec(compute):
     spec = object.__new__(G.GPUSpectra)
     spec.setting, spec._f64_on, spec.ell, spec.donor = "default", True, np.arange(2, 6), dict(G.CENTRE)
+    spec.requested_setting = spec.setting            # as GPUSpectra.__init__ sets it (the batch-size check reads it)
     spec._compute = compute
     return spec
 
@@ -179,5 +184,113 @@ def test_gpu_api_runs_on_gpu():
             "assert np.all(np.isfinite(o['tt'])) and not np.any(o['status'])\n"
             "assert np.array_equal(o['tt'][0], o['tt'][1])\n"
             "print('OK', o['tt'][0, 218])\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=3600)
+    assert "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]
+
+
+# The public call's host-side work: parameters to the device in one transfer, row finiteness reduced on the device
+
+def test_to_device_equals_asarray_per_column():
+    import jax.numpy as jnp
+    cols = {k: np.linspace(0.9, 1.1, 5) * v for k, v in G.CENTRE.items()}
+    th = G._to_device(cols)
+    for k, v in cols.items():
+        ref = jnp.asarray(v)
+        assert th[k].dtype == ref.dtype and th[k].devices() == ref.devices() and np.array_equal(np.asarray(th[k]), v)
+
+
+def test_finite_rows_equal_the_host_check():
+    import jax.numpy as jnp
+    rng = np.random.default_rng(0)
+    host = [rng.standard_normal((6, 7)) for _ in range(8)]
+    host[0][1, 3] = np.nan; host[3][4, 0] = np.inf; host[5][5, 6] = -np.inf     # row 5 lies beyond B = 5: ignored
+    Dl = tuple(jnp.asarray(x) for x in host)
+    idx = dict(tt_unlensed=0, ee_unlensed=1, te_unlensed=2, pp=3, tt=4, ee=5, te=6, bb=7)
+    f = G._finite_rows(Dl, idx, 5)
+    for k, i in idx.items():
+        assert np.array_equal(f[k], np.all(np.isfinite(host[i][:5]), axis=1)), k
+
+
+@pytest.mark.parametrize("f64_on", [True, False])
+def test_device_flags_give_the_same_call_as_the_host_check(f64_on):
+    def make(flags):
+        def compute(cols, f64=False):
+            m = next(iter(cols.values())).shape[0]
+            o = _arrays(m, 4, 2.0 if f64 else 1.0, nan_rows=() if f64 else (1,), failed_rows=() if f64 else (2,))
+            if flags:
+                o["_finite"] = {k: np.all(np.isfinite(o[k]), axis=1) for k in ARRAYS}
+            return o
+        spec = _fake_spec(compute)
+        spec._f64_on = f64_on
+        return spec
+    d = {k: np.full(4, v) for k, v in G.CENTRE.items()}
+    outs = []
+    for flags in (False, True):
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            outs.append((make(flags)(d, unlensed=True), sorted(str(x.message) for x in w)))
+    (a, wa), (b, wb) = outs
+    assert wa == wb and set(a) == set(b) and "_finite" not in b
+    for k in a:
+        assert np.array_equal(np.asarray(a[k]), np.asarray(b[k]), equal_nan=True) if np.asarray(a[k]).dtype.kind == "f" else np.array_equal(a[k], b[k]), k
+    assert (a["status"] != 0).any() if not f64_on else not (a["status"] != 0).any()
+
+
+# device=True: the spectra stay on the device (JAX arrays); the same values, statuses and warnings as the host outputs
+
+@pytest.mark.parametrize("f64_on", [True, False])
+def test_device_outputs_equal_the_host_outputs(f64_on):
+    import jax
+    import jax.numpy as jnp
+
+    def compute(cols, f64=False, device=False):
+        m = next(iter(cols.values())).shape[0]
+        o = _arrays(m, 4, 2.0 if f64 else 1.0, nan_rows=() if f64 else (1,), failed_rows=() if f64 else (2,))
+        o["_finite"] = {k: np.all(np.isfinite(o[k]), axis=1) for k in ARRAYS}
+        if device:
+            o = {k: (jnp.asarray(v) if k in ARRAYS else v) for k, v in o.items()}
+        return o
+
+    d = {k: np.full(4, v) for k, v in G.CENTRE.items()}
+    outs = []
+    for device in (False, True):
+        spec = _fake_spec(compute)
+        spec._f64_on = f64_on
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            outs.append((spec(d, unlensed=True, device=device), sorted(str(x.message) for x in w)))
+    (a, wa), (b, wb) = outs
+    assert wa == wb and set(a) == set(b)
+    for k in ARRAYS:
+        assert isinstance(b[k], jax.Array) and isinstance(a[k], np.ndarray), k
+        assert np.array_equal(np.asarray(b[k]), a[k], equal_nan=True), k
+    assert isinstance(b["status"], np.ndarray) and np.array_equal(a["status"], b["status"])
+    assert np.array_equal(a["ell"], b["ell"]) and a["setting"] == b["setting"]
+
+
+@pytest.mark.skipif(not _gpu_ready(), reason="needs a CUDA card and gradsolve")
+def test_gpu_device_outputs_equal_the_host_outputs():
+    code = ("import numpy as np, jax, gravitax as g\n"
+            "d = {k: [v, v * 1.001] for k, v in g.gpu_api.CENTRE.items()}\n"
+            "a = g.gpu_spectra(d, unlensed=True)\n"
+            "b = g.gpu_spectra(d, unlensed=True, device=True)\n"
+            "for k in ('tt', 'ee', 'te', 'bb', 'pp', 'tt_unlensed', 'ee_unlensed', 'te_unlensed'):\n"
+            "    assert isinstance(b[k], jax.Array) and np.array_equal(np.asarray(b[k]), a[k]), k\n"
+            "assert np.array_equal(a['status'], b['status'])\n"
+            "print('OK')\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=3600)
+    assert "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]
+
+
+@pytest.mark.skipif(not _gpu_ready(), reason="needs a CUDA card and gradsolve")
+def test_gpu_derivative_device_outputs_equal_the_host_outputs():
+    code = ("import numpy as np, jax, gravitax as g\n"
+            "d = {k: [v, v * 1.001] for k, v in g.gpu_api.CENTRE.items()}\n"
+            "a = g.gpu_derivatives(d)\n"
+            "b = g.gpu_derivatives(d, device=True)\n"
+            "for k in ('tt', 'ee', 'te', 'bb', 'pp', 'd_tt', 'd_ee', 'd_te', 'd_bb', 'd_pp'):\n"
+            "    assert isinstance(b[k], jax.Array) and np.array_equal(np.asarray(b[k]), a[k], equal_nan=True), k\n"
+            "assert np.array_equal(a['status'], b['status'])\n"
+            "print('OK')\n")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=3600)
     assert "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]

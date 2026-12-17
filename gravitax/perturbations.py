@@ -329,8 +329,7 @@ def tabulate_perturbation_inputs(bg, thermo, *, uniform_interp=False, n_uniform=
 
 
 # Curved initial conditions carry kf1 = 1 - 3K/k^2, the curvature factor of the dipole-to-quadrupole coupling
-# (Challinor & Lasenby 1999, ApJ 513, 1; Lewis, Challinor & Lasenby 2000, ApJ 538, 473). False drops it (flat-only form).
-_IC_CURV_KF = True
+# (Challinor & Lasenby 1999, ApJ 513, 1; Lewis, Challinor & Lasenby 2000, ApJ 538, 473).
 
 
 def _pol_closure_weights(lmax):
@@ -449,7 +448,7 @@ def initial_state_adiabatic(k, tau_start, bg_grhornomass, bg_grhob, bg_grhoc, gr
 
     r_nu = (bg_grhornomass + grho_mnu) / grho_rad
     omega_tau = (bg_grhob + bg_grhoc) / jnp.sqrt(3.0 * grho_rad) * tau
-    kf1 = (1.0 - 3.0 * K_curv / (k * k)) if (_IC_CURV_KF and K_curv is not None) else 1.0
+    kf1 = (1.0 - 3.0 * K_curv / (k * k)) if K_curv is not None else 1.0
 
     delta_g, q_g, q_nu, pi_nu, f_nu3, eta_k = _rad_era_adiabatic_mode(k, x, omega_tau, r_nu, kf1)
     delta_nu = delta_g                             # adiabatic: the neutrinos share the photon density contrast
@@ -470,12 +469,8 @@ def initial_state_adiabatic(k, tau_start, bg_grhornomass, bg_grhob, bg_grhoc, gr
         v_q = 1.0 / jnp.sqrt(1.0 + (a_start * amnu / q_bins) ** 2)   # v = q/epsilon at the start
         iq0, iq1, iq2 = ix_nu, ix_nu + nqmax, ix_nu + 2 * nqmax   # layout: psi_0(q_1..q_n), psi_1(...), psi_2(...)
         y0 = y0.at[iq0:iq1].set(-0.25 * dlnf0_dlnq * delta_nu)
-        if _NU_IC_ALT:
-            y0 = y0.at[iq1:iq2].set(-dlnf0_dlnq * q_nu / (v_q * k * 3.0))
-            y0 = y0.at[iq2:iq2 + nqmax].set(-0.5 * dlnf0_dlnq * pi_nu)
-        else:
-            y0 = y0.at[iq1:iq2].set(-0.25 * dlnf0_dlnq * q_nu / v_q)
-            y0 = y0.at[iq2:iq2 + nqmax].set(-0.25 * dlnf0_dlnq * pi_nu)
+        y0 = y0.at[iq1:iq2].set(-0.25 * dlnf0_dlnq * q_nu / v_q)
+        y0 = y0.at[iq2:iq2 + nqmax].set(-0.25 * dlnf0_dlnq * pi_nu)
         # higher multipoles start at zero
 
     if de_dynamical and de_model == 'fluid':
@@ -490,31 +485,23 @@ def initial_state_adiabatic(k, tau_start, bg_grhornomass, bg_grhob, bg_grhoc, gr
 # 8piG a^2 p_nu = grho_mnu * p_nu(a) / a^2 from logpnu_spline when the caller passes it, else the relativistic
 # limit rho_mnu_t / 3 (exact for the m = 0 species; accurate in tight coupling, where the slip term acts). The massive
 # species is present even at mnu = 0, because background.py splits N_eff into massless + one massive species.
-_GPRES_NU_ZERO_ALT = False
 
 # Massive-neutrino moment conventions. The hierarchy (psi_0..psi_2 equations in _mode_equations) maps onto
 # the massless (clxr, qr, pir) equations exactly under psi_l = -(1/4) dlnf0/dlnq F_l (Ma & Bertschinger 1995), with
 # F_0 = clxr, F_1 = qr, F_2 = pir. At mnu = 0 the massive block then carries exactly the massless moments
 # (drhonu/clxr, fnu/qr, shearnu/pir = 1).
-# _NU_SHEAR_FACTOR scales the massive-neutrino shear moment.
-_NU_IC_ALT = False
-_NU_SHEAR_FACTOR = 1.0
 
 # Tight-coupling switch. The blend weight uses max(k, 1/tau) / opacity: tight coupling ends when either
 # k / opacity or 1 / (tau opacity) exceeds its threshold, so that at low k the expansion term 1 / (tau opacity) also ends it
 # during recombination.
-_TCA_K_ONLY_ALT = False
 
 # Massive-neutrino shear derivative. The ISW potential derivative needs the full d/dtau of the v-weighted
 # shear moment, sum w (psi_2' v + psi_2 dv/dtau) with dv/dtau = -v^3 (a amnu / q)^2 aH (the second term grows with
 # mass and is zero at mnu = 0).
-_NU_SHEARDOT_ALT = False
 
 
 def _gpres_mnu_t(a, grho_mnu, rho_mnu_t, logpnu_spline):
     """8 pi G a^2 p of the massive species (same units as rho_mnu_t)."""
-    if _GPRES_NU_ZERO_ALT:
-        return 0.0
     if logpnu_spline is not None:
         pnu_bg = jnp.exp(logpnu_spline.evaluate(jnp.log(jnp.maximum(a, 1e-30))))
         return grho_mnu * pnu_bg / (a * a)
@@ -542,7 +529,7 @@ def _nu_perturb(a, amnu, y, ix_nu=IX_NU, nqmax=NQMAX):
 
     drhonu = jnp.dot(w, psi0 / v)
     fnu = jnp.dot(w, psi1)
-    shearnu = jnp.dot(w, psi2 * v) * _NU_SHEAR_FACTOR
+    shearnu = jnp.dot(w, psi2 * v)
 
     return drhonu, fnu, shearnu
 
@@ -576,7 +563,7 @@ def _nu_perturb_scalar(a, amnu, y, ix_nu=IX_NU, nqmax=NQMAX):
             drhonu, fnu, shearnu = d0, d1, d2
         else:
             drhonu, fnu, shearnu = drhonu + d0, fnu + d1, shearnu + d2
-    return drhonu, fnu, shearnu * _NU_SHEAR_FACTOR
+    return drhonu, fnu, shearnu
 
 
 def _nu_hierarchy_block_scalar(a, amnu, y, k, z, dgq, cothxor, ix_nu, nqmax, lmaxnu):
@@ -1083,7 +1070,7 @@ def _mode_equations(tau, y, k, bg_vec, sp_a, sp_opacity, sp_cs2,
         sigma = sigma + mgc['dsig']
         z = z + mgc['dsig']                       # z at the GR eta'; the eta' correction follows
         # Blend weights exactly as below (k tau and opacity; thresholds from hier).
-        _tcp = (k if _TCA_K_ONLY_ALT else jnp.maximum(k, 1.0 / tau)) / opacity
+        _tcp = jnp.maximum(k, 1.0 / tau) / opacity
         _w_tc = jnp.zeros_like(_tcp) if bare_rhs else jax.nn.sigmoid(-tca_sigmoid_coef * (_tcp - 0.005))
         _w_rsa = 0.0 if bare_rhs else jax.nn.sigmoid(0.1 * (k * tau - rsa_threshold))
         _w_ufa = 0.0 if bare_rhs else jax.nn.sigmoid(0.1 * (k * tau - ufa_threshold))
@@ -1116,7 +1103,7 @@ def _mode_equations(tau, y, k, bg_vec, sp_a, sp_opacity, sp_cs2,
             _psi3 = y[_i0 + 3 * nqmax_h:_i0 + 4 * nqmax_h]
             _dpsi2 = k * _v / 5.0 * (2.0 * _psi1 - 3.0 * _psi3) - 2.0 / 15.0 * k * sigma * _dl
             _dv = -_v ** 3 * _aq ** 2 * adotoa
-            _sheardot = jnp.dot(_wq, _dpsi2 * _v + _psi2 * _dv) * _NU_SHEAR_FACTOR
+            _sheardot = jnp.dot(_wq, _dpsi2 * _v + _psi2 * _dv)
             Pdot0_mg = Pdot0_mg + bg_vec[5] * (_sheardot - 2.0 * adotoa * shearnu) / a2_mg
         mg_deta = _mg.eta_correction(mgc, k, adotoa, gpp_mg, dgq, dgpi_mg, sigma, Pdot0_mg, cP_mg)
         z = z - 3.0 * mg_deta / k
@@ -1163,7 +1150,7 @@ def _mode_equations(tau, y, k, bg_vec, sp_a, sp_opacity, sp_cs2,
     # w_tc ~ 1 in TC regime, ~ 0 in full regime. The sigmoid saturates
     # sharply so that in deep tight coupling (tc_param → 0) the full-hierarchy term is not mixed in.
     # The coefficient (tca_sigmoid_coef, default 2000) makes w_tc ~ 1 at tc_param = 0.
-    tc_param = (k if _TCA_K_ONLY_ALT else jnp.maximum(k, 1.0 / tau)) / opacity
+    tc_param = jnp.maximum(k, 1.0 / tau) / opacity
     w_tc = jax.nn.sigmoid(-tca_sigmoid_coef * (tc_param - 0.005))
     if bare_rhs:
         w_tc = jnp.zeros_like(w_tc)

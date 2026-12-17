@@ -272,7 +272,8 @@ def _chi_contraction(es, proj_precision):
         return es
 
     def ces(spec, J, a):
-        assert spec == 'lmt,mt->lm', spec
+        if not (spec == 'lmt,mt->lm'):
+            raise AssertionError(spec)
         return _chi_sum_rule(J, a)
     return ces
 
@@ -410,6 +411,39 @@ def _late_mask(a, k, late_k0, late_keep, late_k1=None, late_pp=False):
     return a * jnp.stack([mk, mk, mk, mk, mk if late_pp else jnp.ones_like(mk)])
 
 
+# E2E_LOS_ZERO_CUT=NB:G (opt-in; None: unchanged): the per-call kernels are not built where they are exactly zero. Below each
+# multipole's first non-zero Bessel table entry the Hermite lookup reads only zeros, so J, J', J'', J/x^2 are exactly zero there.
+# The plan (zero_cut_plan) is set by e2e_kernel at statics time from the fixed fine-k and chi grids and the tables;
+# los_transfer_chi_nodes then builds and contracts each multipole group of a band of fine-k chunks only on the chi columns where
+# a kernel of the group can be non-zero for the band's largest k. The sums lose exact-zero terms only: results change at round-off.
+_ZERO_CUT = None
+
+
+def zero_cut_plan(k_fine, chi, n_l, k_chunk, first_nonzero, x0, inv_dx, n_bands, n_groups):
+    """Static plan for _ZERO_CUT. first_nonzero (n_l,): per table row, the first index where any of the four Bessel tables (j_l,
+    j_{l+1} and their derivatives) is non-zero. The fine-k chunks (padded as los_transfer_chi_nodes pads) are split into n_bands
+    contiguous bands and the multipole rows into n_groups contiguous groups; a chi column is kept for (band, group) when the lookup
+    cell of x = k_max chi (k_max the band's largest k) reaches the group's first non-zero entry. numpy, static.
+    Returns dict(sig=(n_k, n_l, n_chi, k_chunk), bands=((c0, c1, ((r0, r1, t0, t1), ...)), ...)): chunks c0:c1, rows r0:r1,
+    columns t0:t1."""
+    import numpy as np
+    kf, ch = np.asarray(k_fine, dtype=np.float64), np.asarray(chi, dtype=np.float64)
+    s = np.asarray(first_nonzero, dtype=np.int64)
+    n_k, m = kf.shape[0], int(k_chunk)
+    kp = np.concatenate([kf, np.full((-n_k) % m, kf[-1])]).reshape(-1, m)
+    nc = kp.shape[0]
+    bands = []
+    for cb in np.array_split(np.arange(nc), min(int(n_bands), nc)):
+        cell = np.clip(np.floor((float(kp[cb].max()) * ch - x0) * inv_dx), 0, None)     # the lookup cell of the band's largest x
+        groups = []
+        for rb in np.array_split(np.arange(int(n_l)), min(int(n_groups), int(n_l))):
+            live = np.nonzero(cell + 1 >= s[rb].min())[0]      # the cell's upper node reaches a non-zero entry of some row
+            t0, t1 = (int(live[0]), int(live[-1]) + 1) if live.size else (0, 0)
+            groups.append((int(rb[0]), int(rb[-1]) + 1, t0, t1))
+        bands.append((int(cb[0]), int(cb[-1]) + 1, tuple(groups)))
+    return dict(sig=(int(n_k), int(n_l), int(ch.shape[0]), m), bands=tuple(bands))
+
+
 def los_transfer_chi_nodes(s_nodes, Wk, k_fine, chi, w, ells_compute, bessel_eval, k_chunk=250,
                            proj_dtype=None, proj_precision=None, kernel_tables=None, late_k0=None, late_keep=None, late_k1=None, late_pp=False):
     """One cosmology on the shared chi grid. s_nodes (5, n_k_ode, n_chi) = (j0, j1, j2, E, lens) at the ODE k
@@ -461,7 +495,33 @@ def los_transfer_chi_nodes(s_nodes, Wk, k_fine, chi, w, ells_compute, bessel_eva
 
     if kernel_tables is not None and kernel_tables.shape[:2] != (nc, 4):
         raise ValueError(f"kernel_tables shape {kernel_tables.shape} does not match {nc} chunks of {k_chunk}")
-    T, E, P = jax.lax.map(one, (kc, Wc) if kernel_tables is None else (kc, Wc, kernel_tables))   # (nc, n_l, m)
+    zc = _ZERO_CUT
+    if kernel_tables is None and zc is not None and zc["sig"] == (n_k, int(il_all.shape[0]), int(chi.shape[0]), int(k_chunk)):
+        def band_one(groups):      # E2E_LOS_ZERO_CUT: one chunk of a band, each multipole group on its kept chi columns
+            def one_z(args):
+                k, W = args
+                a = es('mk,ckt->cmt', W, src)                            # (5, m, n_chi)
+                if late_keep is not None:
+                    a = _late_mask(a, k, late_k0, late_keep, late_k1, late_pp)
+                Ts, Es, Ps = [], [], []
+                for r0, r1, t0, t1 in groups:
+                    if t1 <= t0:                                         # every kernel of the group is zero on the band
+                        z = jnp.zeros((r1 - r0, k.shape[0]), a.dtype)
+                        Ts.append(z); Es.append(z); Ps.append(z)
+                        continue
+                    J, Jd, Jdd, Jx2 = _kernels(k, chi[t0:t1], w[t0:t1], ells_compute, il_all[r0:r1], bessel_eval)
+                    if proj_dtype is not None:
+                        J, Jd, Jdd, Jx2 = (q.astype(proj_dtype) for q in (J, Jd, Jdd, Jx2))
+                    at = a[:, :, t0:t1]
+                    Ts.append(ces('lmt,mt->lm', J, at[0]) + ces('lmt,mt->lm', Jd, at[1]) + ces('lmt,mt->lm', Jdd, at[2]))
+                    Es.append(ces('lmt,mt->lm', Jx2, at[3]))
+                    Ps.append(ces('lmt,mt->lm', J, at[4]))
+                return jnp.concatenate(Ts), jnp.concatenate(Es), jnp.concatenate(Ps)
+            return one_z
+        parts = [jax.lax.map(band_one(g), (kc[c0:c1], Wc[c0:c1])) for c0, c1, g in zc["bands"]]
+        T, E, P = (jnp.concatenate([p[i] for p in parts]) for i in range(3))                       # (nc, n_l, m)
+    else:
+        T, E, P = jax.lax.map(one, (kc, Wc) if kernel_tables is None else (kc, Wc, kernel_tables))   # (nc, n_l, m)
     unchunk = lambda A: jnp.moveaxis(A, 0, 1).reshape(A.shape[1], -1)[:, :n_k]
     if proj_dtype is None:
         return unchunk(T), unchunk(E), unchunk(P)
@@ -580,6 +640,22 @@ def _col_groups(keep, n_chi, n_groups, min_cols):
             for (a, b, lo, hi) in groups]
 
 
+# Rows per slice of los_kernel_groups' keep map: the float64 magnitudes of one slice of rows exist at a time (about 1 GiB at the
+# balanced / accurate grids, 4 x 32 x 500 x 2115 values), instead of the float64 copy of a whole chunk (about 10 GiB, plus its
+# absolute value). The keep map is the same, bitwise: the same float64 operations on every element, row by row.
+_KEEP_ROWS = 32
+
+
+@jax.jit
+def _keep_rows(Ks, eps):
+    """For a slice of rows Ks (4, n, k_chunk, n_chi): (any kernel non-negligible per (row, column): (n, n_chi), the same for kernel 0
+    alone: (n, n_chi)); negligible = |K| <= eps * the row's maximum of |K| over (k, chi), in float64."""
+    A = jnp.abs(Ks.astype(jnp.float64))
+    row = jnp.max(A, axis=(2, 3), keepdims=True)                           # (4, n, 1, 1)
+    big = A > eps * row
+    return jnp.any(big, axis=(0, 2)), jnp.any(big[0], axis=1)
+
+
 def los_kernel_groups(kernel_tables, n_groups=4, eps=1e-12, min_cols=64, n_chunks=None, t_max_chunks=None, phi_full=False):
     """KernelGroups from dense los_kernel_tables (nc, 4, n_l, k_chunk, n_chi). An element of kernel q in row l is
     negligible when |K_q[l, m, t]| <= eps * max over (m, t) of |K_q[l]|; a chi column t is kept for row l when any kernel
@@ -604,9 +680,10 @@ def los_kernel_groups(kernel_tables, n_groups=4, eps=1e-12, min_cols=64, n_chunk
     for c in range(nc):
         K = get(c)
         n_l, n_chi = K.shape[1], K.shape[3]
-        A = jnp.abs(K.astype(jnp.float64) if K.dtype != jnp.float64 else K)
-        row = jnp.max(A, axis=(2, 3), keepdims=True)                       # (4, n_l, 1, 1)
-        keep = np.asarray(jnp.any(A > eps * row, axis=(0, 2)))             # (n_l, n_chi)
+        keep, keep0 = np.zeros((n_l, n_chi), bool), np.zeros((n_l, n_chi), bool)
+        for l0 in range(0, n_l, _KEEP_ROWS):                               # (n_l, n_chi): per slice of rows (memory)
+            k_, k0_ = _keep_rows(K[:, l0:l0 + _KEEP_ROWS], eps)
+            keep[l0:l0 + _KEEP_ROWS], keep0[l0:l0 + _KEEP_ROWS] = np.asarray(k_), np.asarray(k0_)
         if t_max_chunks is not None:
             keep = keep.copy()
             keep[:, int(t_max_chunks[c]):] = False
@@ -617,13 +694,13 @@ def los_kernel_groups(kernel_tables, n_groups=4, eps=1e-12, min_cols=64, n_chunk
             if t_max_chunks is None:
                 raise ValueError("phi_full needs t_max_chunks")
             if int(t_max_chunks[c]) < n_chi:     # a cut chunk: the lensing kernel on all its non-negligible columns, on its own groups
-                kp = np.asarray(jnp.any(A[0] > eps * row[0], axis=1))        # (n_l, n_chi)
+                kp = keep0                                                     # (n_l, n_chi), kernel 0 alone
                 pg = _col_groups(kp, n_chi, n_groups, min_cols)
                 pblocks.append(tuple(jax.block_until_ready(K[0, a:b, :, lo:hi]) for (a, b, lo, hi) in pg if hi > lo))
                 pmeta.append(tuple(pg))
             else:
                 pblocks.append(()); pmeta.append(None)
-        del K, A, row
+        del K
     if phi_full:
         return KernelGroups(tuple(blocks), tuple(meta), n_l, None, tuple(pblocks), tuple(pmeta))
     return KernelGroups(tuple(blocks), tuple(meta), n_l)
@@ -840,7 +917,8 @@ def attach_chi_static(static_args, chi, *, k_interp='cheb', k_chunk=250):
     the k chunk. Checks that the Bessel table bound covers k_fine[-1] * chi.max()."""
     import numpy as np
     chi = np.asarray(chi, dtype=float)
-    assert chi.ndim == 1 and np.all(np.diff(chi) < 0), "chi must be strictly descending (tau ascending)"
+    if not (chi.ndim == 1 and np.all(np.diff(chi) < 0)):
+        raise AssertionError("chi must be strictly descending (tau ascending)")
     kf = jnp.asarray(static_args['k_fine_shared']); ka = jnp.asarray(static_args['k_arr_shared'])
     xneed = float(kf[-1]) * float(chi.max()) + 2.0
     xmax = static_args.get('bessel_xmax_shared')

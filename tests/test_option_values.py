@@ -4,7 +4,7 @@ import pytest
 from gravitax.params import default_params
 
 
-@pytest.mark.parametrize("value", ["recfast_cosmorec", "hyrec", "RECFAST", ""])
+@pytest.mark.parametrize("value", ["recfast2", "other", "RECFAST", ""])
 def test_unknown_recombination_raises(value):
     from gravitax.background import compute_background
     from gravitax.thermodynamics import compute_thermodynamics

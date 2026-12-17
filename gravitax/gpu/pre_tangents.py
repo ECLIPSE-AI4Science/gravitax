@@ -26,9 +26,9 @@ pre_tangents runs three stages:
                             y0_dot (B,3,3)
     (b) REC_TANGENTS(p, y0, p_dot, y0_dot) -> ys (B,11201,3), ys_dot (B,3,11201,3), status (B,), tstatus (B,3);
                             status 0 = ok, tstatus 0 or 4 = ok. The default is rec_tangents_jax: the
-                            segscan on rec_flat and its derivative (REC_TANGENT_ROUTE: 'assoc' = the associative-scan
-                            tangent, thermodynamics._SEGSCAN_TANGENT; 'scan' = JAX through the loop; REC_SOLVE: the
-                            3x3 solver in each Rodas5 step). With PRE_REC=kernel, gradsolve's
+                            segscan on rec_flat and its derivative (the associative-scan tangent,
+                            thermodynamics._SEGSCAN_TANGENT = 'assoc'; Cramer's rule for the 3x3 solve in each
+                            Rodas5 step, REC_SOLVE). With PRE_REC=kernel, gradsolve's
                             kernel is used for this stage.
     (c) derivative of rec_post + the rest of pre_one along (e_k, ys_dot[:, k]), vmapped over the 4 directions.
     PRE_REC=kernel: gradsolve's recombination tangent kernel is (b) (make_rec_tangents_kernel).
@@ -39,6 +39,7 @@ jax.config.update("jax_enable_x64", True)
 from gravitax.gpu import e2e_kernel as E  # noqa: E402
 from gravitax import rec_kernel_spec as R  # noqa: E402
 from gravitax import thermodynamics as TH  # noqa: E402
+from gravitax.export_cache import cached_jit  # noqa: E402
 
 DIRS = ("omega_b_h2", "omega_c_h2", "h", "tau_reion")
 LEAVES = ("tab", "p", "y0", "t_save", "src", "tau0", "tau_star", "A_s", "n_s")
@@ -83,12 +84,9 @@ def _flush(tan):
 
 
 D_REC = 3                                                            # omega_b_h2, omega_c_h2, h move rec_params
-REC_TANGENT_ROUTE = os.environ.get("PRE_REC_TANGENT", "assoc")       # route of the JAX tangent: 'assoc' | 'scan'
-assert REC_TANGENT_ROUTE in ("assoc", "scan"), REC_TANGENT_ROUTE
-# 3x3 solver inside every Rodas5 step of the JAX tangent, primal scan and tangent ('cramer' | 'lu', thermodynamics._solve3);
-# 'cramer' agrees with the LU scan to round-off.
-REC_SOLVE = os.environ.get("PRE_REC_SOLVE", "cramer")
-assert REC_SOLVE in ("cramer", "lu"), REC_SOLVE
+REC_TANGENT_ROUTE = "assoc"                                          # route of the JAX tangent: the associative scan
+# 3x3 solver inside every Rodas5 step of the JAX tangent, primal scan and tangent (thermodynamics._solve3).
+REC_SOLVE = "cramer"
 
 
 def _with_dirs(th, x):
@@ -110,7 +108,7 @@ def _rec_inputs_one(th):
     return rp, y0, rpd, y0d
 
 
-rec_inputs_jvp = jax.jit(jax.vmap(_rec_inputs_one))
+rec_inputs_jvp = cached_jit(jax.vmap(_rec_inputs_one), name="pre_tangents.rec_inputs_jvp")
 
 
 def _rec_tangents_jax(p, y0, p_dot, y0_dot):
@@ -130,14 +128,15 @@ def _rec_tangents_jax(p, y0, p_dot, y0_dot):
     return ys, ysd, jnp.zeros((B,), jnp.int32), jnp.zeros((B, D), jnp.int32)
 
 
-rec_tangents_jax = jax.jit(_rec_tangents_jax)
+rec_tangents_jax = cached_jit(_rec_tangents_jax, name="pre_tangents.rec_tangents_jax")
 
 # PRE_REC=kernel: gradsolve's recombination tangent kernel
 # (gravitax/gpu/rec_tangents.py): cuda_rodas5p on rec_flat_ascending with
 # tangents = D_REC; the primal is the forward recombination kernel's (E2E_REC=gpu) and the tangent the exact derivative
 # of that discrete solve. ONE batched call. The tangent driver is gravitax/gpu/rec_tangents.py. Device as _make_pre_rec.
 PRE_REC = os.environ.get("PRE_REC", "jax")                           # 'jax' (rec_tangents_jax) | 'kernel'
-assert PRE_REC in ("jax", "kernel"), PRE_REC
+if not (PRE_REC in ("jax", "kernel")):
+    raise AssertionError(PRE_REC)
 REC_KERNEL_INFO = {}
 
 
@@ -154,7 +153,7 @@ def make_rec_tangents_kernel(device=None):
     # Tolerances: the forward kernel's (E2E_REC_RTOL / E2E_REC_ATOL).
     REC_KERNEL_INFO.update(engine_dir=eng, engine_commit=E.ENGINE_COMMIT, device=device, nt=D_REC,
                            cpu_threads=os.environ.get("GRADSOLVE_CPU_THREADS"), rtol=E.REC_RTOL, atol=E.REC_ATOL,
-                           tmat_floor_rates_only=bool(TH._TMAT_FLOOR_RATES_ONLY), he_override=str(TH._HE_OVERRIDE))
+                           tmat_floor_rates_only=True, he_override='none')
     return RT.make_rec_tangents(R, nt=D_REC, device=device, rtol=E.REC_RTOL, atol=E.REC_ATOL)
 
 
@@ -187,7 +186,7 @@ def _post_rec(th, chi, ys, ysd):
     return jax.vmap(_post_rec_one, in_axes=(0, None, 0, 0))(th, chi, ys, ysd)
 
 
-post_rec_jvp = jax.jit(_post_rec)
+post_rec_jvp = cached_jit(_post_rec, name="pre_tangents.post_rec_jvp")
 
 
 def pre_tangents(th, chi, rest_device=None):
@@ -243,11 +242,13 @@ def post_jvp_lensed(st):
     are those of the forward run, and then compute_lensed_cls (hoisted tables, LENS_CHUNK cosmologies per pass).
     (S, Sdot, pr, prdot) as post_jvp -> (Dl, Dl_dot), each (B, 8, ell_out - 1): unlensed TT, EE, TE, pp and lensed TT,
     EE, TE, BB at l = 2 .. ell_out (the forward post's outputs, in that order)."""
-    assert E.LENSED, "post_jvp_lensed needs E2E_LENSED=1"
+    if not (E.LENSED):
+        raise AssertionError("post_jvp_lensed needs E2E_LENSED=1")
     # E2E_LOS_LATE_TAPER, T and E only: the taper is a fixed 0/1 mask on the T/E sources, jnp.where(a_save < 1/(1 + ZCUT), ...), with a_save
     # = the scale factor at the saves (pr["src"][..., 0]). The mask is held constant (stop_gradient): the tangent of the sources
     # themselves is in S-dot, the taper only multiplies them by the same mask.
-    assert not (E.LATE_PP or E.LATE_CUT_TE), "This configuration is not available in this release."
+    if not (not E.LATE_PP):
+        raise NotImplementedError("This configuration is not available in this release.")
     _late = E.LATE_K0 is not None
     if E.LOS_PROJ == "f32" and E.LOS_PREC == "bf16x3":
         # opt-in: the float32 projection's per-contraction rule (los_gemm) reaches this jvp through make_post's LOS_KW.
@@ -289,7 +290,7 @@ def post_jvp_lensed(st):
     def lens_jvp(U, Ud, ells_all, tabs):
         one = lambda x: jax.jvp(lambda v: jnp.stack(lens_one(v[0], v[1], v[2], v[3], ells_all, tabs)), (x[0],), (x[1],))
         return jax.lax.map(one, (U, Ud), batch_size=E.LENS_CHUNK)
-    fl = jax.jit(lens_jvp)
+    fl = cached_jit(lens_jvp, name="pre_tangents.lens_jvp")
 
     def run(S, Sd, pr, prd):
         nlx = (post.nl_inputs(pr), prd["nl"]) if E.PP_NONLIN else ()
@@ -410,7 +411,8 @@ def post_jvp_batched(st, k_chunk=None, proj_dtype="forward", proj_precision="for
     from gravitax import los_batched as LB
     from gravitax.los_integration import _interp_uniform_table_hermite as _h
     from gravitax.primordial import primordial_pk
-    assert E.LENSED, "post_jvp_batched needs E2E_LENSED=1"
+    if not (E.LENSED):
+        raise AssertionError("post_jvp_batched needs E2E_LENSED=1")
     post = E.make_post(st)
     kc = E.LOS_KW["los_k_chunk"] if k_chunk is None else int(k_chunk)
     pdt = E.LOS_KW["los_proj_dtype"] if proj_dtype == "forward" else proj_dtype
@@ -443,8 +445,7 @@ def post_jvp_batched(st, k_chunk=None, proj_dtype="forward", proj_precision="for
         s_c = None if E.CHI_STAR_REF is None else chi_star / E.CHI_STAR_REF      # E2E_CHI_STRETCH: the saves' physical distances are s chi
         chi_p = chi if s_c is None else chi * s_c
         lens_w = jnp.where(chi_p > 1e-10, (chi_star - chi_p) / (chi_star * chi_p), 0.0)
-        if A_._LOS_CHI_LENS_CUT:
-            lens_w = jnp.where(chi_p < chi_star, lens_w, 0.0)
+        lens_w = jnp.where(chi_p < chi_star, lens_w, 0.0)          # cut at chi_star, as assembly's shared-chi line of sight
         zero, lv = jnp.zeros((), S.dtype), live[None, :]
         s_nodes = jnp.stack([jnp.where(lv, S[..., 0], zero), jnp.where(lv, S[..., 4] * lens_w[None, :], zero),
                              jnp.where(lv, S[..., 1], zero), jnp.where(lv, S[..., 2], zero), jnp.where(lv, S[..., 3], zero)])
@@ -489,7 +490,7 @@ def post_jvp_batched(st, k_chunk=None, proj_dtype="forward", proj_precision="for
         return jax.vmap(lambda *tg: jax.jvp(f, prim, tg), out_axes=(None, 0))(*tans)
 
     prep_axes = (0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, None)
-    prep_jit = jax.jit(jax.vmap(prep_one, in_axes=prep_axes, out_axes=0))
+    prep_jit = cached_jit(jax.vmap(prep_one, in_axes=prep_axes, out_axes=0), name="pre_tangents.prep")
 
     # ---- stage 2: project (the batch of cosmologies explicit; statics are jit arguments, never constants) --------------
     # The k-integral weights of E2E_KFINE_RULE (st["kw"], ln k weights, as the plain post's st["wk"] under E2E_LOS_CL), the late T/E taper
@@ -516,7 +517,7 @@ def post_jvp_batched(st, k_chunk=None, proj_dtype="forward", proj_precision="for
                                 _h(x, x0, inv_dx, n_x, tabs[1][il], tabs[3][il], E.BESSEL_DX))
         stretch = None if not stretched else dict(s=s_c, ds=ds_c[:, :ds_nodes.shape[1]], interp=_interp)
         return LB.los_cl_chi_nodes_jvp(s_nodes, ds_nodes, Wk, kf, chi, w, ells, bessel, q, dq, kc, pdt, ppr, ktab, late=late, keep=keep, stretch=stretch)
-    project_jit = jax.jit(project)
+    project_jit = cached_jit(project, name="pre_tangents.project")
 
     # ---- stage 3: fin (per cosmology; the directions vmapped, the primal once) -----------------------------------------
     def fin_one(I, dI, S4, dS4, S_w, dS_w, t, dt, tau0, dtau0, ts, dts, A, dA, n, dn, T, ells, ells_all, ells_lim):
@@ -531,7 +532,7 @@ def post_jvp_batched(st, k_chunk=None, proj_dtype="forward", proj_precision="for
         return jax.vmap(lambda *tg: jax.jvp(f, prim, tg), out_axes=(None, 0))(*tans)
 
     fin_axes = (0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, None, None, None)
-    fin_jit = jax.jit(jax.vmap(fin_one, in_axes=fin_axes, out_axes=(0, 1)))
+    fin_jit = cached_jit(jax.vmap(fin_one, in_axes=fin_axes, out_axes=(0, 1)), name="pre_tangents.fin")
 
     def unlensed_jvp(S, Sd, t, td, tau0, tau0d, ts, tsd, A, Ad, n, nd, live, T, *rest):
         a_save, rest = (rest[0], rest[1:]) if late is not None else (None, rest)   # E2E_LOS_LATE_TAPER: a_save (B, n_chi) positional after T (and before nl)
@@ -586,6 +587,8 @@ def post_jvp_batched(st, k_chunk=None, proj_dtype="forward", proj_precision="for
     run.unlensed_jvp, run.stat, run.n_out = unlensed_jvp, post.stat, post.n_out
     run.stages = dict(prep=prep_jit, project=project_jit, fin=fin_jit)
     run.k_chunk, run.proj_dtype, run.proj_precision, run.limber_lbatch = kc, pdt, ppr, limber_lbatch
+    # the stage bodies, for the reverse mode of the post (gravitax/gpu/post_vjp.py); reading them changes nothing here
+    run.parts = dict(prep=_prep, fin=_fin, late=late, kw_fixed=kw_fixed, stretched=stretched)
     if E.PP_NONLIN:
         run.nl_inputs = post.nl_inputs
     return run
@@ -607,9 +610,11 @@ def nl_tangent(kt, B, d=None):
 # GX_GRAD_PRE_REST_BMIN (default 16) cosmologies, stage (c) post_rec_jvp (jvp of rec_post and the rest of pre_one, splines on the knots) on the card
 # instead of the host, with the host recombination history moved there; its outputs are already on the card (the later transfer disappears).
 PRE_REST = os.environ.get("GX_GRAD_PRE_REST") or None
-assert PRE_REST in (None, "gpu"), f"GX_GRAD_PRE_REST must be 'gpu' (or unset), got {PRE_REST!r}"
+if not (PRE_REST in (None, "gpu")):
+    raise AssertionError(f"GX_GRAD_PRE_REST must be 'gpu' (or unset), got {PRE_REST!r}")
 PRE_REST_BMIN = int(os.environ.get("GX_GRAD_PRE_REST_BMIN") or 16)
-assert PRE_REST_BMIN >= 1, PRE_REST_BMIN
+if not (PRE_REST_BMIN >= 1):
+    raise AssertionError(PRE_REST_BMIN)
 REST_INFO = {}
 
 

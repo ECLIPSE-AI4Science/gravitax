@@ -98,7 +98,8 @@ def los_cl_chi_nodes_jvp(s_nodes, ds_nodes, Wk, k_fine, chi, w, ells_compute, be
     B, _, n_ode, n_chi = s_nodes.shape
     n_t = ds_nodes.shape[1]
     n_d = dq.shape[1]
-    assert n_t <= n_d and ds_nodes.shape[:1] == (B,), (ds_nodes.shape, dq.shape)
+    if not (n_t <= n_d and ds_nodes.shape[:1] == (B,)):
+        raise AssertionError((ds_nodes.shape, dq.shape))
     n_l, n_k = ells_compute.shape[0], k_fine.shape[0]
     il_all = jnp.arange(n_l)
     n_pad = (-n_k) % k_chunk

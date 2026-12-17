@@ -179,7 +179,8 @@ def build_mg_vec(mg, bg):
         _field('width_lna', DEFAULT_WIDTH_LNA), _field('width_lnk', DEFAULT_WIDTH_LNK),
     ])
     tail = jnp.concatenate([header, edges_a, edges_k, amps_mu, amps_sig])
-    assert tail.shape[0] == _tail_length(n)
+    if not (tail.shape[0] == _tail_length(n)):
+        raise AssertionError
     return tail
 
 

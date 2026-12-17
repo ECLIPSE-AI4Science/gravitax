@@ -13,7 +13,7 @@ import pytest
 jax.config.update("jax_enable_x64", True)
 
 from gravitax import thermodynamics as TH
-from gravitax._gradsolve_rodas5p_step import rodas5p_advance
+from gradsolve.solvers.rodas5p_step import lu_solve_w, rodas5p_stages_and_error
 
 
 def _rhs(z, y, lam=5.0):
@@ -27,10 +27,11 @@ def _rhs(z, y, lam=5.0):
 Y0 = jnp.array([1.0, 0.5, 2.0])
 
 
-def test_lu_path_is_the_vendored_step():
+def test_lu_path_is_gradsolves_step_with_one_lu_per_step():
     for z0, dz in ((3.0, -0.1), (1.0, -0.37), (2.0, 0.05)):
         a = TH._segscan_rodas5p_step(_rhs, jnp.float64(z0), jnp.float64(dz), Y0, solve='lu')
-        b = rodas5p_advance(lambda z, y, p: _rhs(z, y), jnp.float64(z0), Y0, jnp.float64(dz), None)
+        b = rodas5p_stages_and_error(lambda z, y, p: _rhs(z, y), jnp.float64(z0), Y0, jnp.float64(dz), None,
+                                     solve_w=lu_solve_w)[0]
         np.testing.assert_array_equal(a, b)
 
 

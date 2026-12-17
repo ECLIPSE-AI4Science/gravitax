@@ -1,7 +1,7 @@
 """Rodas5P (Steinebach 2023) as ODE solvers for GRAVITAX's own adaptive loop.
 
 Every Rosenbrock path (C_l, P(k), joint; one mode and shared-step batches) runs the classes below.
-The method core is gradsolve's pure-JAX Rodas5P step (``gravitax/_gradsolve_rodas5p_step.py``). The solver
+The method core is gradsolve's pure-JAX Rodas5P step (``gradsolve.solvers.rodas5p_step``). The solver
 classes below implement the ODE-solver library's public ``AbstractAdaptiveSolver`` /
 ``AbstractLocalInterpolation`` interface. They take one trial step; the library's
 ``diffeqsolve`` loop, the ``PIDController`` and ``SaveAt`` stay in charge of the adaptive
@@ -39,7 +39,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from gravitax._gradsolve_rodas5p_step import rodas5p_dense_eval, rodas5p_stages_and_error
+from gradsolve.solvers.rodas5p_step import lu_solve_w, rodas5p_dense_eval, rodas5p_stages_and_error
 
 __all__ = ['Rodas5P', 'Rodas5PBatched', 'Rodas5PHermite', 'Rodas5PInterpolation',
            'rodas5p_step_with_dense', 'coloured_jacobian', 'solve_w_fp32', 'solve_w_block']
@@ -50,9 +50,9 @@ def rodas5p_step_with_dense(f, t, y, dt, p, jac=None, solve_w=None):
 
     gradsolve's public ``rodas5p_stages_and_error``; ``coeffs = (y, y_next, D1, D2, D3)`` is the
     Horner bundle ``rodas5p_dense_eval`` takes. ``jac`` and ``solve_w`` are gradsolve's hooks (None = its
-    defaults: automatic-differentiation Jacobian, one dense LU per step).
+    defaults: automatic-differentiation Jacobian, one dense LU factorisation per step).
     """
-    return rodas5p_stages_and_error(f, t, y, dt, p, jac=jac, solve_w=solve_w)
+    return rodas5p_stages_and_error(f, t, y, dt, p, jac=jac, solve_w=lu_solve_w if solve_w is None else solve_w)
 
 
 def coloured_jacobian(fy, y, seed, colors, mask):
@@ -151,7 +151,7 @@ class Rodas5P(diffrax.AbstractAdaptiveSolver):
         if self.lu_fp32 and self.block_config is not None:
             raise ValueError("Rodas5P: lu_fp32 and block_config are exclusive")
         solve_w = solve_w_fp32 if self.lu_fp32 else (
-            solve_w_block(self.block_config) if self.block_config is not None else None)
+            solve_w_block(self.block_config) if self.block_config is not None else lu_solve_w)
         return jac, solve_w
 
     def order(self, terms):

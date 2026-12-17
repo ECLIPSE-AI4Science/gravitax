@@ -32,11 +32,18 @@ def _interp_cl_to_all_ell(ells_all_f, ells_compute_jax, cl):
     Rule: the C1 'cubic' only when the knots are both many (>= 150) and dense
     (mean spacing, output multipoles per knot len(ells_all_f) / len(ells_compute), <= 10);
     'cubic2' otherwise. Both shapes are static at trace time (a Python branch, not a traced op).
+
+    A spectrum with a non-finite knot value (an ODE solve that stopped early returns NaN) is NaN at every output
+    multipole: the spline is fed zeros in place of the non-finite values, so that the C2 spline's linear solve gets finite
+    input (equinox raises on non-finite input, also under jit and the derivative transforms), and its output is multiplied
+    by NaN (by 1.0 when every knot is finite, which leaves finite results unchanged), so that its derivatives are NaN too.
     """
     n_knots = ells_compute_jax.shape[0]
     dense = n_knots >= 150 and ells_all_f.shape[0] / n_knots <= 10.0
     method = 'cubic' if dense else 'cubic2'
-    return interpax.interp1d(ells_all_f, ells_compute_jax, cl, method=method)
+    finite = jnp.isfinite(cl)
+    out = interpax.interp1d(ells_all_f, ells_compute_jax, jnp.where(finite, cl, 0.0), method=method)
+    return out * jnp.where(jnp.all(finite, axis=0), 1.0, jnp.nan)
 
 
 def _cheb_k_nodes(n, k_min=1e-5, k_max=0.5):
@@ -167,6 +174,27 @@ def _k_interp_col(k_interp, lnk_fine, lnk_ode, col):
     return interpax.interp1d(lnk_fine, lnk_ode, col, method='cubic')
 
 
+def _grid_inputs_at_value(bg, thermo, params):
+    """bg, thermo and params as compute_cls's grid placement reads them. Under jax.jacfwd, jax.jvp or jax.grad (outside
+    jit) every traced leaf is replaced by its value, so the grids compute_cls places itself are those of the cosmology's
+    value and carry no tangent, as when the cosmology is concrete. Concrete inputs, and traced inputs without a value
+    (under jit or vmap), are returned unchanged."""
+    if not any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves((bg, thermo, params))):
+        return bg, thermo, params
+
+    def value(x):
+        return np.asarray(jax.lax.stop_gradient(x)) if isinstance(x, jax.core.Tracer) else x
+    try:
+        return tuple(jax.tree_util.tree_map(value, d) for d in (bg, thermo, params))
+    except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
+        return bg, thermo, params
+
+
+def _float_value(x):
+    """float(x); under jax.jacfwd, jax.jvp or jax.grad the value of a traced scalar (its tangent is dropped)."""
+    return float(np.asarray(jax.lax.stop_gradient(x)))
+
+
 def _place_k_nodes_traceable(*, purpose, **kwargs):
     # The two default purposes go through the JAX routine, so that
     # tangents reach the interior nodes.
@@ -177,7 +205,8 @@ from gravitax.perturbations import tabulate_perturbation_inputs
 from gravitax.solvers import _evolve_single_k, _evolve_batch_k
 from gravitax.los_integration import _tabulate_jl, _uniform_lookup, _interp_uniform_table_hermite
 from gravitax.parallel import pmap_over_k
-from gravitax.presets import DEFAULT_PER_K_TOL  # performant-default per-k tol (sentinel)
+from gravitax.solver_status import _raise_if_failed, _worst_status
+from gravitax.presets import DEFAULT_PER_K_TOL, DEFAULT_PER_K_TOL_RODAS5P  # per-k tolerance schedules (sentinels)
 
 
 
@@ -243,6 +272,20 @@ def _chunked_map(fn, xs, chunk_size):
     chunks = jax.tree.map(_pad_and_reshape, xs)
     results = jax.lax.map(lambda chunk: jax.vmap(fn)(chunk), chunks)
     return jax.tree.map(lambda r: r.reshape((-1,) + r.shape[2:])[:n], results)
+
+
+def _resolve_per_k_tol(per_k_tol, solver):
+    """The per-k tolerance schedule compute_cls applies. The signature default (DEFAULT_PER_K_TOL_RODAS5P) resolves per
+    solver: its own schedule for 'rodas5p', DEFAULT_PER_K_TOL for 'kvaerno5', none for the other solvers;
+    DEFAULT_PER_K_TOL with another solver than 'kvaerno5' resolves to none. Any other schedule needs 'rodas5p' or
+    'kvaerno5'."""
+    if per_k_tol is DEFAULT_PER_K_TOL_RODAS5P:
+        return {'rodas5p': DEFAULT_PER_K_TOL_RODAS5P, 'kvaerno5': DEFAULT_PER_K_TOL}.get(solver)
+    if per_k_tol is DEFAULT_PER_K_TOL and solver != 'kvaerno5':
+        return None
+    if per_k_tol is not None and solver not in ('kvaerno5', 'rodas5p'):
+        raise ValueError("This configuration is not available in this release.")
+    return per_k_tol
 
 
 def _make_per_k_tols(k_arr, per_k_tol):
@@ -377,6 +420,58 @@ def _chunked_vmap(fn, n, chunk_size):
     return jax.tree.map(lambda a: a.reshape((n_tiles * chunk_size,) + a.shape[2:])[:n], tiles)
 
 
+# Envelope nodes on which the Limber C_L^phiphi samples the Weyl source (see compute_cls).
+_LIMBER_N_K_FINE = 4000
+
+
+def _kfine_trapu(k_lo, k_hi, n):
+    """(k, w): n nodes and weights in ln k of the alias-free fine-k rule (grids.kfine_trapezoid) over [k_lo, k_hi].
+    The nodes depend only on the range; a traced end point is read at its value."""
+    from gravitax.grids import kfine_trapezoid
+
+    def _f(x):
+        try:
+            return float(x)
+        except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError, TypeError):
+            return float(jax.lax.stop_gradient(x))
+    return kfine_trapezoid(_f(k_lo), _f(k_hi), 1.0, n_nodes=int(n))
+
+
+def _limber_cut_panel(chi_up, integ_up, m_up, chi_cut, weyl_cut, chi_ls, P_R_cut):
+    """Correction to jnp.trapezoid(integ_up, chi_up) of a Limber integrand (chi ascending, zero outside the mask m_up)
+    whose lower limit is the wavenumber cut chi_cut = (L + 1/2) / k_max. The nodes move with tau0, so the plain sum would
+    jump whenever a node crosses chi_cut; the panel between the first node inside and the node below it is replaced by
+    the partial panel [chi_cut, first node inside], with the integrand at chi_cut (Weyl source weyl_cut, primordial power
+    P_R_cut). The integral is then continuous in tau0, and equal to the plain sum when a node sits on chi_cut."""
+    j = jnp.argmax(m_up)                                       # first node inside, in increasing chi
+    jm = jnp.maximum(j - 1, 0)
+    has_cut = jnp.any(m_up) & (j > 0) & (chi_cut > chi_up[jm]) & (chi_cut < chi_up[j])
+    W_cut = (chi_ls - chi_cut) / (chi_ls * chi_cut)
+    f_cut = chi_cut * P_R_cut * (weyl_cut * W_cut) ** 2
+    f_j = integ_up[j]
+    old_panel = 0.5 * (chi_up[j] - chi_up[jm]) * f_j           # the trapezoid's panel (integrand 0 below)
+    new_panel = 0.5 * (chi_up[j] - chi_cut) * (f_cut + f_j)
+    return jnp.where(has_cut, new_panel - old_panel, 0.0)
+
+
+def _weyl_at_last_k(tau_cut, tau_out, w_last):
+    """The Weyl source at the table's last wavenumber and the time tau_cut (a scalar inside tau_out), with w_last the
+    table's last row (n_tau,): the value of interpax.interp2d(lnk[-1:], [tau_cut], lnk, tau_out, table, method='cubic').
+    On its last k node the bicubic patch is the cubic Hermite in tau of that row with interpax's 'cubic' derivative
+    estimate along tau (approx_df, row by row), so the two agree to round-off. Written without a matrix product, so that
+    XLA does not merge it with the product of the main Limber interpolation, which shares interp2d's 16 x 16 matrix (the
+    merged product needs a concatenated copy of that interpolation's operand)."""
+    fy = interpax.approx_df(tau_out, w_last, method='cubic', axis=0)
+    j = jnp.clip(jnp.searchsorted(tau_out, tau_cut, side='right'), 1, tau_out.shape[0] - 1)
+    dy = tau_out[j] - tau_out[j - 1]
+    t = (tau_cut - tau_out[j - 1]) * jnp.where(dy == 0, 0.0, 1.0 / dy)
+    f0, f1 = w_last[j - 1], w_last[j]
+    d0, d1 = fy[j - 1] * dy, fy[j] * dy
+    c2 = -3.0 * f0 + 3.0 * f1 - 2.0 * d0 - d1
+    c3 = 2.0 * f0 - 2.0 * f1 + d0 + d1
+    return f0 + t * (d0 + t * (c2 + t * c3))
+
+
 def _compute_cl_pp_limber_jax(
     sources_weyl,
     k_arr,
@@ -476,14 +571,19 @@ def _compute_cl_pp_limber_jax(
         # chi_arr = tau0 - tau_out is monotonically DECREASING in array order;
         # trapezoid wants increasing x. Reverse both before integrating.
         chi_up, integ_up = chi_arr[::-1], integrand_masked[::-1]
-        return jnp.pi / (2.0 * L_half ** 3) * jnp.trapezoid(integ_up, chi_up)
+        total = jnp.trapezoid(integ_up, chi_up)
+
+        # Lower limit at the exact wavenumber cut k_full[-1] (continuous in tau0; see _limber_cut_panel).
+        tau_cut = jnp.clip(tau0 - L_half / k_full[-1], tau_out[0], tau_out[-1])
+        weyl_cut = _weyl_at_last_k(tau_cut, tau_out, sw_full[-1])     # interp2d at (lnk_full[-1], tau_cut), to round-off
+        total = total + _limber_cut_panel(chi_up, integ_up, full_mask[::-1], L_half / k_full[-1], weyl_cut, chi_ls,
+                                          primordial_pk(A_s, n_s, k_pivot, n_run, k_full[-1]))
+        return jnp.pi / (2.0 * L_half ** 3) * total
 
     cl_pp_raw_limber = jax.vmap(_cl_at_one_L)(ells)
     return cl_pp_raw_limber
 
 
-# Shared-chi line of sight: cut the lensing weight at chi_star. False = the uncut weight (as the tau path).
-_LOS_CHI_LENS_CUT = True
 
 
 def _los_and_assemble_from_sources(
@@ -554,10 +654,9 @@ def _los_and_assemble_from_sources(
         chi_ls = tau0_jax - tau_star_jax
         chi_p = los_chi if los_stretch is None else los_chi * los_stretch          # the saves' physical distances
         lens_w = jnp.where(chi_p > 1e-10, (chi_ls - chi_p) / (chi_ls * chi_p), 0.0)
-        if _LOS_CHI_LENS_CUT:
-            # W = 0 behind last scattering (chi >= chi_ls).
-            # W is zero at chi_ls, so the cut is continuous.
-            lens_w = jnp.where(chi_p < chi_ls, lens_w, 0.0)
+        # The lensing weight is cut at chi_star: W = 0 behind last scattering (chi >= chi_ls); W is zero at chi_ls, so the
+        # cut is continuous.
+        lens_w = jnp.where(chi_p < chi_ls, lens_w, 0.0)
         _zero = jnp.zeros((), sources_j0.dtype)
         _live = los_live[None, :]
         s_nodes = jnp.stack([jnp.where(_live, _s, _zero) for _s in (sources_j0, sources_j1, sources_j2, sources_E)]
@@ -764,8 +863,11 @@ def _compute_cls_inner(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                        per_k_rtol=None, per_k_atol=None,
                        n_run=0.0, k_interp='cubic',
                        los_chi=None, los_chi_w=None, los_live=None, los_Wk=None, los_k_chunk=250,
-                       k_fine_weights=None):
+                       k_fine_weights=None, return_status=False):
     """JIT-compiled inner pipeline: ODE evolution -> source interp -> LOS -> assembly.
+
+    With ``return_status=True`` the status of every k-mode (int32, shape (N_k,): 0 complete, 1 max_steps reached,
+    2 step size too small, 3 other failure) follows the seven outputs; the sources of a mode that did not complete are NaN.
 
     All inputs are JAX arrays or CubicSpline PyTrees. No Python control flow,
     no print statements, no numpy -- fully traceable by XLA.
@@ -788,6 +890,7 @@ def _compute_cls_inner(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                 k, tau_out_jax, bg_vec, sp_a, sp_opacity, sp_cs2,
                 sp_vis, sp_exptau,
                 tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                return_status=True,
                 use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                 logpnu_spline=logpnu_spline,
                 has_massive_nu_pert=has_massive_nu_pert,
@@ -796,15 +899,16 @@ def _compute_cls_inner(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                 rhs_concat=rhs_concat, n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, curved=curved)
         _xs = (k_arr_jax, per_k_rtol, per_k_atol)
         if chunk_size is not None and chunk_size > 1:
-            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = _chunked_map(_solve_one_k_tol, _xs, chunk_size)
+            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = _chunked_map(_solve_one_k_tol, _xs, chunk_size)
         else:
-            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = jax.lax.map(_solve_one_k_tol, _xs)
+            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = jax.lax.map(_solve_one_k_tol, _xs)
     elif y_init_per_k is None:
         def _solve_one_k(k):
             return _evolve_single_k(
                 k, tau_out_jax, bg_vec, sp_a, sp_opacity, sp_cs2,
                 sp_vis, sp_exptau,
                 tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                return_status=True,
                 use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                 logpnu_spline=logpnu_spline,
                 has_massive_nu_pert=has_massive_nu_pert,
@@ -812,9 +916,9 @@ def _compute_cls_inner(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                 adjoint=adjoint, lmax=lmax, use_sparse=use_sparse, channel_mask=channel_mask,
                 rhs_concat=rhs_concat, n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, curved=curved)
         if chunk_size is not None and chunk_size > 1:
-            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = _chunked_map(_solve_one_k, k_arr_jax, chunk_size)
+            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = _chunked_map(_solve_one_k, k_arr_jax, chunk_size)
         else:
-            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = jax.lax.map(_solve_one_k, k_arr_jax)
+            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = jax.lax.map(_solve_one_k, k_arr_jax)
     else:
         def _solve_one_k(args):
             k, y_init = args
@@ -822,6 +926,7 @@ def _compute_cls_inner(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                 k, tau_out_jax, bg_vec, sp_a, sp_opacity, sp_cs2,
                 sp_vis, sp_exptau,
                 tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                return_status=True,
                 use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                 logpnu_spline=logpnu_spline,
                 has_massive_nu_pert=has_massive_nu_pert,
@@ -829,10 +934,10 @@ def _compute_cls_inner(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                 adjoint=adjoint, lmax=lmax, use_sparse=use_sparse, channel_mask=channel_mask,
                 y_init_override=y_init, tau_start_override=tau_start_override,
                 rhs_concat=rhs_concat, n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, curved=curved)
-        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = jax.lax.map(
+        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = jax.lax.map(
             _solve_one_k, (k_arr_jax, y_init_per_k))
 
-    return _los_and_assemble_from_sources(
+    out = _los_and_assemble_from_sources(
         sources_j0, sources_j1, sources_j2, sources_E, sources_weyl,
         k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
         tau0_jax, tau_star_jax,
@@ -848,6 +953,7 @@ def _compute_cls_inner(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
         los_chi=los_chi, los_chi_w=los_chi_w, los_live=los_live, los_Wk=los_Wk, los_k_chunk=los_k_chunk,
         k_fine_weights=k_fine_weights,
     )
+    return (*out, _status) if return_status else out
 
 
 # JIT-compiled version of the inner pipeline.
@@ -857,7 +963,7 @@ _compute_cls_inner_jit = jax.jit(
     static_argnames=('use_rodas5', 'has_massive_nu_pert', 'max_steps',
                      'adjoint', 'lmax', 'chunk_size', 'use_sparse',
                      'ell_loop', 'los_k_chunk_size', 'solver_name', 'rhs_concat', 'de_dynamical', 'de_model', 'curved', 'n_ap_steps',
-                     'time_variable', 'k_interp', 'los_k_chunk'),
+                     'time_variable', 'k_interp', 'los_k_chunk', 'return_status'),
 )
 # Note: logrhonu_spline is a CubicSpline PyTree, so it is NOT
 # a static argument -- it will be traced through by JAX.
@@ -889,7 +995,7 @@ _compute_cls_inner_jit_fp32lu = jax.jit(
     static_argnames=('use_rodas5', 'has_massive_nu_pert', 'max_steps',
                      'adjoint', 'lmax', 'chunk_size', 'use_sparse',
                      'ell_loop', 'los_k_chunk_size', 'solver_name', 'rhs_concat', 'de_dynamical', 'de_model', 'curved', 'n_ap_steps',
-                     'time_variable', 'k_interp', 'los_k_chunk'),
+                     'time_variable', 'k_interp', 'los_k_chunk', 'return_status'),
 )
 
 
@@ -907,8 +1013,11 @@ def _compute_sources_ode_grid(k_arr_jax, tau_out_jax,
                                solver_name=None, rhs_concat=False, n_ap_steps=None,
                        de_dynamical=False, de_model='fluid', curved=False,
                                time_variable='tau',
-                               per_k_rtol=None, per_k_atol=None):
+                               per_k_rtol=None, per_k_atol=None, return_status=False):
     """JIT-compiled source function extraction on ODE k-grid only.
+
+    With ``return_status=True`` the status of every k-mode (int32, shape (N_k_ode,): 0 complete, 1 max_steps reached,
+    2 step size too small, 3 other failure) follows the five sources; the sources of a mode that did not complete are NaN.
 
     Returns 5 source arrays of shape (N_k_ode, N_tau) — no interpolation
     to fine grid. k-interpolation to fine
@@ -929,6 +1038,7 @@ def _compute_sources_ode_grid(k_arr_jax, tau_out_jax,
                 k, tau_out_jax, bg_vec, sp_a, sp_opacity, sp_cs2,
                 sp_vis, sp_exptau,
                 tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                return_status=True,
                 use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                 logpnu_spline=logpnu_spline,
                 has_massive_nu_pert=has_massive_nu_pert,
@@ -938,15 +1048,16 @@ def _compute_sources_ode_grid(k_arr_jax, tau_out_jax,
                 channel_mask=channel_mask, rhs_concat=rhs_concat, n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, curved=curved)
         _xs = (k_arr_jax, per_k_rtol, per_k_atol)
         if chunk_size is not None and chunk_size > 1:
-            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = _chunked_map(_solve_one_k_tol, _xs, chunk_size)
+            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = _chunked_map(_solve_one_k_tol, _xs, chunk_size)
         else:
-            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = jax.lax.map(_solve_one_k_tol, _xs)
+            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = jax.lax.map(_solve_one_k_tol, _xs)
     elif y_init_per_k is None:
         def _solve_one_k(k):
             return _evolve_single_k(
                 k, tau_out_jax, bg_vec, sp_a, sp_opacity, sp_cs2,
                 sp_vis, sp_exptau,
                 tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                return_status=True,
                 use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                 logpnu_spline=logpnu_spline,
                 has_massive_nu_pert=has_massive_nu_pert,
@@ -955,9 +1066,9 @@ def _compute_sources_ode_grid(k_arr_jax, tau_out_jax,
                 rsa_threshold=rsa_threshold, ufa_threshold=ufa_threshold,
                 channel_mask=channel_mask, rhs_concat=rhs_concat, n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, curved=curved)
         if chunk_size is not None and chunk_size > 1:
-            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = _chunked_map(_solve_one_k, k_arr_jax, chunk_size)
+            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = _chunked_map(_solve_one_k, k_arr_jax, chunk_size)
         else:
-            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = jax.lax.map(_solve_one_k, k_arr_jax)
+            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = jax.lax.map(_solve_one_k, k_arr_jax)
     else:
         def _solve_one_k(args):
             k, y_init = args
@@ -965,6 +1076,7 @@ def _compute_sources_ode_grid(k_arr_jax, tau_out_jax,
                 k, tau_out_jax, bg_vec, sp_a, sp_opacity, sp_cs2,
                 sp_vis, sp_exptau,
                 tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                return_status=True,
                 use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                 logpnu_spline=logpnu_spline,
                 has_massive_nu_pert=has_massive_nu_pert,
@@ -973,12 +1085,13 @@ def _compute_sources_ode_grid(k_arr_jax, tau_out_jax,
                 rsa_threshold=rsa_threshold, ufa_threshold=ufa_threshold,
                 channel_mask=channel_mask, rhs_concat=rhs_concat, n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, curved=curved,
                 y_init_override=y_init, tau_start_override=tau_start_override)
-        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = jax.lax.map(
+        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = jax.lax.map(
             _solve_one_k, (k_arr_jax, y_init_per_k))
-    return sources_j0, sources_j1, sources_j2, sources_E, sources_weyl
+    out = sources_j0, sources_j1, sources_j2, sources_E, sources_weyl
+    return (*out, _status) if return_status else out
 
 
-_compute_sources_ode_grid_jit = jax.jit(_compute_sources_ode_grid, static_argnames=('use_rodas5', 'has_massive_nu_pert', 'max_steps', 'adjoint', 'lmax', 'chunk_size', 'use_sparse', 'solver_name', 'rhs_concat', 'de_dynamical', 'de_model', 'curved', 'n_ap_steps', 'time_variable'))
+_compute_sources_ode_grid_jit = jax.jit(_compute_sources_ode_grid, static_argnames=('use_rodas5', 'has_massive_nu_pert', 'max_steps', 'adjoint', 'lmax', 'chunk_size', 'use_sparse', 'solver_name', 'rhs_concat', 'de_dynamical', 'de_model', 'curved', 'n_ap_steps', 'time_variable', 'return_status'))
 
 
 def _compute_sources_batched(k_arr_jax, tau_out_jax,
@@ -989,8 +1102,11 @@ def _compute_sources_batched(k_arr_jax, tau_out_jax,
                               rtol=1e-5, atol=1e-9, max_steps=4096,
                               adjoint=None, lmax=None, chunk_size=16,
                               channel_mask=None, de_dynamical=False, de_model='fluid', curved=False,
-                              solver_name='rodas5p'):
+                              solver_name='rodas5p', return_status=False):
     """Compute sources with the shared-step batched Rodas5P solver (GPU-oriented).
+
+    With ``return_status=True`` the status of every k-mode (int32, shape (N_k,); the modes of a batch share one status)
+    follows the five sources; the sources of a batch that did not complete are NaN.
 
     Groups k-modes into batches of chunk_size and evolves each batch
     simultaneously (``solvers._evolve_batch_k``, ``Rodas5PBatched``): one adaptive
@@ -1016,7 +1132,7 @@ def _compute_sources_batched(k_arr_jax, tau_out_jax,
             rtol=rtol, atol=atol, max_steps=max_steps,
             adjoint=adjoint, lmax=lmax,
             channel_mask=channel_mask, de_dynamical=de_dynamical, de_model=de_model, curved=curved,
-            solver_name=solver_name)
+            solver_name=solver_name, return_status=True)
 
     # lax.map over batches (each batch runs ONE batched solver loop)
     results = jax.lax.map(_solve_batch, k_batches)
@@ -1026,12 +1142,13 @@ def _compute_sources_batched(k_arr_jax, tau_out_jax,
     def _flatten(arr):
         return arr.reshape((-1,) + arr.shape[2:])[:n]
 
-    return jax.tree.map(_flatten, results)
+    out = jax.tree.map(_flatten, results)
+    return out if return_status else out[:-1]
 
 
 _compute_sources_batched_jit = jax.jit(
     _compute_sources_batched,
-    static_argnames=('has_massive_nu_pert', 'max_steps', 'adjoint', 'lmax', 'chunk_size', 'de_dynamical', 'de_model', 'curved', 'solver_name'))
+    static_argnames=('has_massive_nu_pert', 'max_steps', 'adjoint', 'lmax', 'chunk_size', 'de_dynamical', 'de_model', 'curved', 'solver_name', 'return_status'))
 
 
 def _los_transfer_vmap_scan(src_j0, src_j1, src_j2, src_E, src_lens,
@@ -1281,11 +1398,11 @@ def _compute_cls_inner_vmap(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                        de_dynamical=False, de_model='fluid', curved=False,
                        time_variable='tau',
                        per_k_rtol=None, per_k_atol=None,
-                       n_run=0.0, k_interp='cubic', k_fine_weights=None):
+                       n_run=0.0, k_interp='cubic', k_fine_weights=None, return_status=False):
     """GPU-optimized inner pipeline using vmap over k-modes and ℓ-loop.
 
     Same interface as _compute_cls_inner but uses jax.vmap instead of
-    jax.lax.map over the k-modes.
+    jax.lax.map over the k-modes (including ``return_status``).
     """
     lnk_ode = jnp.log(k_arr_jax)
 
@@ -1298,13 +1415,14 @@ def _compute_cls_inner_vmap(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                 k, tau_out_jax, bg_vec, sp_a, sp_opacity, sp_cs2,
                 sp_vis, sp_exptau,
                 tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                return_status=True,
                 use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                 logpnu_spline=logpnu_spline,
                 has_massive_nu_pert=has_massive_nu_pert,
                 rtol=rtol_k, atol=atol_k, max_steps=max_steps,
                 adjoint=adjoint, lmax=lmax, use_sparse=use_sparse, channel_mask=channel_mask,
                 rhs_concat=rhs_concat, n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, curved=curved)
-        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = jax.vmap(
+        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = jax.vmap(
             _solve_one_k_tol)(k_arr_jax, per_k_rtol, per_k_atol)
     else:
         def _solve_one_k(k):
@@ -1312,6 +1430,7 @@ def _compute_cls_inner_vmap(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                 k, tau_out_jax, bg_vec, sp_a, sp_opacity, sp_cs2,
                 sp_vis, sp_exptau,
                 tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                return_status=True,
                 use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                 logpnu_spline=logpnu_spline,
                 has_massive_nu_pert=has_massive_nu_pert,
@@ -1319,7 +1438,7 @@ def _compute_cls_inner_vmap(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
                 adjoint=adjoint, lmax=lmax, use_sparse=use_sparse, channel_mask=channel_mask,
                 rhs_concat=rhs_concat, n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, curved=curved)
 
-        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = jax.vmap(_solve_one_k)(k_arr_jax)
+        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _status = jax.vmap(_solve_one_k)(k_arr_jax)
 
     # Resample every source onto the fine k grid
     def _interp_sources(sources):
@@ -1415,10 +1534,11 @@ def _compute_cls_inner_vmap(k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
     Dl_TE = _interp_cl_to_all_ell(ells_all_f, ells_compute_jax, Cl_TE)
     Dl_pp = _interp_cl_to_all_ell(ells_all_f, ells_compute_jax, Cl_pp)
 
-    return Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl
+    out = Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl
+    return (*out, _status) if return_status else out
 
 
-_compute_cls_inner_vmap_jit = jax.jit(_compute_cls_inner_vmap, static_argnames=('use_rodas5', 'has_massive_nu_pert', 'max_steps', 'adjoint', 'lmax', 'use_sparse', 'solver_name', 'rhs_concat', 'de_dynamical', 'de_model', 'curved', 'n_ap_steps', 'time_variable', 'k_interp'))
+_compute_cls_inner_vmap_jit = jax.jit(_compute_cls_inner_vmap, static_argnames=('use_rodas5', 'has_massive_nu_pert', 'max_steps', 'adjoint', 'lmax', 'use_sparse', 'solver_name', 'rhs_concat', 'de_dynamical', 'de_model', 'curved', 'n_ap_steps', 'time_variable', 'k_interp', 'return_status'))
 
 
 def _compute_cls_inner_vmap_fp32lu(*args, **kwargs):
@@ -1432,7 +1552,7 @@ def _compute_cls_inner_vmap_fp32lu(*args, **kwargs):
         _solvers._RODAS5_USE_FP32_LU = _prev
 
 
-_compute_cls_inner_vmap_jit_fp32lu = jax.jit(_compute_cls_inner_vmap_fp32lu, static_argnames=('use_rodas5', 'has_massive_nu_pert', 'max_steps', 'adjoint', 'lmax', 'use_sparse', 'solver_name', 'rhs_concat', 'de_dynamical', 'de_model', 'curved', 'n_ap_steps', 'time_variable', 'k_interp'))
+_compute_cls_inner_vmap_jit_fp32lu = jax.jit(_compute_cls_inner_vmap_fp32lu, static_argnames=('use_rodas5', 'has_massive_nu_pert', 'max_steps', 'adjoint', 'lmax', 'use_sparse', 'solver_name', 'rhs_concat', 'de_dynamical', 'de_model', 'curved', 'n_ap_steps', 'time_variable', 'k_interp', 'return_status'))
 
 
 def _coerce_parallel_mode_for_solver(parallel_mode, solver):
@@ -1451,17 +1571,18 @@ def _coerce_parallel_mode_for_solver(parallel_mode, solver):
     return parallel_mode
 
 
-# The defaults below are those of the standard configuration: solver='kvaerno5' with the
-# per-k tolerance schedule per_k_tol=DEFAULT_PER_K_TOL (the 'kvaerno5_per_k' entry of
-# PRECISION_PRESETS). resolve_precision('reference') selects solver='rodas5p' and per_k_tol=None.
-def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
+# The defaults below are those of the standard configuration: solver='rodas5p' (gradsolve's adaptive Rodas5P) with
+# the per-k tolerance schedule per_k_tol=DEFAULT_PER_K_TOL_RODAS5P (the 'default' entry of PRECISION_PRESETS).
+# solver='kvaerno5' with the default per_k_tol gives the 'kvaerno5_per_k' configuration; resolve_precision('reference')
+# selects solver='rodas5p' and per_k_tol=None.
+def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=3000, N_tau=2800,
                 k_arr=None, k_fine=None, tau_out=None, bessel_xmax=None,
-                solver='kvaerno5', rtol=1e-5, atol=1e-8, max_steps=32768,
+                solver='rodas5p', rtol=1e-5, atol=1e-8, max_steps=262144,
                 adjoint=None, lmax=12, los_method='trapezoid',
                 fftlog_n_fftlog=16384, fftlog_n_k_dense=0, fftlog_bias=-1.1,
                 bucketing=True, n_devices=None, parallel_mode='chunked',
-                chunk_size=64, gpu_max_steps=16384,
-                k_fine_mode='envelope',
+                chunk_size=None, gpu_max_steps=16384,
+                k_fine_mode='trapu',
                 k_interp='cheb',
                 source_cache_dir=None,
                 ode_on_fine_grid=False,
@@ -1471,7 +1592,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
                 rsa_threshold=1.0e9,
                 ufa_threshold=1.0e9,
                 channel_mask=None,
-                bessel_dx: float = 0.01,
+                bessel_dx: float = 0.1,
                 bessel_tables=None,
                 bessel_method='table',
                 return_intermediates: bool = False,
@@ -1485,10 +1606,11 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
                 background_interp='cubic',
                 time_variable='tau',
                 ell_sampling='mid',
-                per_k_tol=DEFAULT_PER_K_TOL,
+                per_k_tol=DEFAULT_PER_K_TOL_RODAS5P,
                 tensors=False, l_tensor_max=500, tensor_grids=None,
                 dark_energy_model=None, massive_neutrinos=None,
                 los_chi=None, los_live=None, los_chi_w=None, los_Wk=None, los_k_chunk=250,
+                k_fine_weights=None,
                 ):
     """Compute the CMB angular power spectra of one cosmology, from the ODE solve to C_ell.
 
@@ -1521,6 +1643,17 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         Number of k-modes for ODE evolution.
     N_k_fine : int
         Number of fine k-modes for C_ell integration.
+    k_fine_mode : str
+        Rule of the fine k-grid built when ``k_fine`` is None. 'trapu' (default): the trapezoid rule of
+        ``gravitax.grids.kfine_trapezoid``, N_k_fine nodes uniform in k + 0.01 ln k over the ODE k range with their
+        weights; it integrates the oscillation of the transfer functions in k without aliasing, so that the derivatives
+        of the C_ell on grids held fixed stay within about 1e-3 of their converged values at every multipole (N_k_fine
+        3000, N_tau 2800). 'envelope': N_k_fine nodes placed on the envelope of the transfer functions, with Simpson's
+        rule in ln k.
+    k_fine_weights : array or None, optional
+        Quadrature weights in ln k for the k integrals of the C_ell, one per node of ``k_fine`` (which must then be
+        given). None (default): the rule of k_fine_mode for a grid built here; Simpson's rule in ln k for a given
+        ``k_fine``.
     N_tau : int
         Number of tau output points.
     k_interp : str
@@ -1531,8 +1664,13 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         N_k_ode equal to the number of panel nodes.
     bessel_xmax : float, optional
         Maximum x = k*chi for Bessel table construction (concrete value).
-        If None, computed from the grids (requires concrete tau0).
-    bessel_dx : float, default 0.01
+        If None, computed from the grids (at the value of tau0 under a derivative transform).
+
+    Grids and derivatives: the grids left to compute_cls (k_arr, k_fine, tau_out, bessel_xmax and the Limber C_L^phiphi
+    nodes) are placed from the values of bg, thermo and params. Under jax.jacfwd, jax.jvp or jax.grad they carry no
+    tangent, so the derivative is that of the spectra on those grids, and it equals the derivative with the same grids
+    passed as keywords. Grids passed as keywords are used as given.
+    bessel_dx : float, default 0.1
         Grid spacing of the Bessel lookup tables. Smaller dx improves
         interpolation accuracy.
     bessel_tables : 8-tuple or None, default None
@@ -1543,10 +1681,9 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         to bypass both caches. When the disk cache is pre-seeded via
         ``precompute_bessel_tables(..., save=True)``, the build is skipped across fresh processes.
     solver : str, optional
-        ODE solver to use: 'kvaerno5' (default
-        implicit DIRK, the batched-GPU config with
-        per_k_tol) or 'rodas5p' (Rosenbrock, Rodas5P with its own
-        continuous extension; selected by precision='reference').
+        ODE solver to use: 'rodas5p' (default; the Rosenbrock method Rodas5P on gradsolve's adaptive loop, with its
+        own continuous extension) or 'kvaerno5' (implicit DIRK; with the default per_k_tol it gives the
+        'kvaerno5_per_k' configuration).
     los_method : str, optional
         LOS integration method:
         - 'trapezoid' (default, JIT-compiled Bessel-table convolution)
@@ -1588,7 +1725,8 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         For 'batched': batch size of the shared-step Rodas5P solve.
         Ignored for other parallel modes.
     gpu_max_steps : int, optional
-        Maximum ODE steps for GPU modes ('batched', 'chunked', 'vmap'). Default 16384.
+        Maximum ODE steps of the parallel modes ('batched', 'chunked', 'vmap') on a GPU. Default 16384.
+        On the CPU, max_steps applies.
     lens_method : str, optional
         Controls how C_L^{phi phi} (lensing potential power spectrum) is computed.
         Orthogonal to los_method — any combination is valid.
@@ -1601,10 +1739,25 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         (only used when lens_method='limber_hybrid'). Default 40.
     limber_k_ext_max : float, optional
         Maximum k [Mpc^-1] used in the Limber integration (default 1.4).
+
+    Returns
+    -------
+    dict
+        The spectra and their grids. The key ``'solver_status'`` is a float64 scalar: 0.0 when every ODE solve (the
+        k-modes, the recombination solve and the tensor modes) completed, 1.0 when one reached max_steps, 2.0 when the
+        step size of one became too small, 3.0 for any other solver failure (the worst over the modes). A mode that did
+        not complete makes the spectra NaN. Called directly, the function raises RuntimeError in that case, naming the
+        first failing mode. Under jax.jit, jax.vmap or a derivative transform it does not raise: the NaN stands and
+        ``'solver_status'`` says why.
     """
     # Check the supported parameter values.
     from gravitax.params import _check_supported_params
     _check_supported_params(params)
+    # jax.grad goes through gravitax.grad_via_jacfwd (the gradient from the forward-mode Jacobian); a reverse-mode adjoint
+    # of the ODE solve is not offered.
+    if adjoint is not None and not isinstance(adjoint, diffrax.ForwardMode):
+        raise ValueError("compute_cls: adjoint accepts diffrax.ForwardMode() only. For jax.grad, wrap the function with "
+                         "gravitax.grad_via_jacfwd.")
     if time_variable != 'tau':
         raise NotImplementedError(
             "This configuration is not available in this release.")
@@ -1622,6 +1775,10 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         raise NotImplementedError("This configuration is not available in this release.")
     curved = False
     _k_fine_weights = None
+    if k_fine_weights is not None:
+        if k_fine is None or np.shape(k_fine_weights) != np.shape(k_fine):
+            raise ValueError("k_fine_weights needs k_fine with one weight per node.")
+        _k_fine_weights = np.asarray(k_fine_weights, dtype=np.float64)
     # de_model selects the DE perturbation backend.
     # compute_cls kwarg overrides the params value.
     de_model = (dark_energy_model if dark_energy_model is not None
@@ -1663,6 +1820,10 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
     # Solver dispatch.
     from gravitax.solvers import resolve_solver_alias
     solver = resolve_solver_alias(solver)
+    # chunk_size None: the solver's default. Rodas5P on the CPU solves the k-modes one after the other (a vmap over a chunk
+    # waits for its slowest mode at every step); other solvers and devices take chunks of 64.
+    if chunk_size is None:
+        chunk_size = 1 if (solver == 'rodas5p' and jax.default_backend() == 'cpu') else 64
     _ALLOWED_SOLVERS = ('rodas5p', 'kvaerno5', 'ap_imex')
     if solver not in _ALLOWED_SOLVERS:
         raise ValueError(
@@ -1721,8 +1882,8 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
     if parallel_mode in ('vmap', 'chunked', 'batched'):
         bucketing = False
 
-    # Reduce max_steps for GPU modes (smaller XLA graph)
-    if parallel_mode in ('vmap', 'chunked', 'batched'):
+    # Reduce max_steps for the parallel modes on a GPU (smaller XLA graph); on the CPU max_steps applies as given.
+    if parallel_mode in ('vmap', 'chunked', 'batched') and jax.default_backend() != 'cpu':
         max_steps = min(max_steps, gpu_max_steps)
 
     # Disable sparse Jacobian + block solver for GPU-parallel modes
@@ -1744,9 +1905,20 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         except TypeError:
             return "<traced>"
 
+    # The grids compute_cls places itself are placed from the values of bg, thermo and params: under jax.jacfwd, jax.jvp or
+    # jax.grad they carry no tangent, and the derivative is that of the spectra on those grids. Grids given by the caller are
+    # used as given.
+    bg_g, thermo_g, params_g = _grid_inputs_at_value(bg, thermo, params)
+    tau0_g = bg_g['tau0']
+    _k_fine_given = k_fine is not None
+    _w_rule = None                                   # weights of the 'trapu' rule when it builds k_fine
     if ode_on_fine_grid:
         if k_fine is None:
-            k_fine = _place_k_nodes_traceable(purpose=k_fine_mode, n_nodes=N_k_fine, bg=bg, thermo=thermo, params=params)
+            if k_fine_mode == 'trapu':
+                k_fine, _w_rule = _kfine_trapu(1e-5, 0.5, N_k_fine)
+            else:
+                k_fine = _place_k_nodes_traceable(purpose=k_fine_mode, n_nodes=N_k_fine, bg=bg_g, thermo=thermo_g,
+                                                  params=params_g)
         if k_arr is None:
             k_arr = k_fine
         nk = len(k_arr)
@@ -1763,7 +1935,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
                         n_nodes=N_k_ode,
                         bg=bg,
                         thermo=thermo,
-                        params=params)
+                        params=params_g)
         elif k_interp == 'cheb':
             # Guard: the barycentric k-interpolation is exact only on Chebyshev (2nd kind) nodes in
             # ln k. k_interp='cheb' needs Chebyshev nodes.
@@ -1781,11 +1953,23 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         nk = len(k_arr)
         _vprint(f"  {nk} k-modes from {_fmt_k(k_arr[0])} to {_fmt_k(k_arr[-1])} Mpc^-1")
         if k_fine is None:
-            k_fine = _place_k_nodes_traceable(purpose=k_fine_mode, n_nodes=N_k_fine, bg=bg, thermo=thermo, params=params,
-                                              k_range=(k_arr[0], k_arr[-1]))
+            if k_fine_mode == 'trapu':
+                k_fine, _w_rule = _kfine_trapu(k_arr[0], k_arr[-1], N_k_fine)
+            else:
+                k_fine = _place_k_nodes_traceable(purpose=k_fine_mode, n_nodes=N_k_fine, bg=bg_g, thermo=thermo_g,
+                                                  params=params_g, k_range=(k_arr[0], k_arr[-1]))
+    if _k_fine_weights is None and _w_rule is not None:
+        _k_fine_weights = np.asarray(_w_rule, dtype=np.float64)
+    # Nodes on which the Limber C_L^phiphi samples the Weyl source: _LIMBER_N_K_FINE envelope nodes over the ODE k range,
+    # whatever fine-k rule and k_fine the line of sight uses, so that the Limber integral does not depend on them.
+    if ode_on_fine_grid:
+        _k_limber_nodes = k_fine
+    else:
+        _k_limber_nodes = _place_k_nodes_traceable(purpose='envelope', n_nodes=_LIMBER_N_K_FINE, bg=bg_g, thermo=thermo_g,
+                                                   params=params_g, k_range=(k_arr[0], k_arr[-1]))
     if tau_out is None:
         _k_top = 0.5 if isinstance(k_arr, jax.core.Tracer) else k_arr[-1]   # traced closed nodes end at k_max = 0.5
-        tau_out = place_tau_nodes(n_nodes=N_tau, k_top=_k_top, bg=bg, thermo=thermo, tau_range=(1.0, tau0 - 1))
+        tau_out = place_tau_nodes(n_nodes=N_tau, k_top=_k_top, bg=bg_g, thermo=thermo_g, tau_range=(1.0, float(tau0_g) - 1))
     ntau = len(tau_out)
     _vprint(f"  {ntau} time samples on the output grid")
 
@@ -1795,21 +1979,17 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
     k_fine_jax = jnp.array(k_fine)
     lnk_fine = jnp.log(k_fine_jax)
 
-    # Per-k ODE tolerance schedule (tau-path kvaerno5). It is on in the standard
-    # configuration: the per_k_tol default is DEFAULT_PER_K_TOL. When
+    # Per-k ODE tolerance schedule (tau path, Rodas5P or Kvaerno5). It is on in the standard
+    # configuration: the per_k_tol default is DEFAULT_PER_K_TOL_RODAS5P. When
     # per_k_tol is a scheme dict, build per-k (rtol_arr, atol_arr) on the ODE
     # k-grid; these are mapped alongside k through the tau solve so each mode
     # is solved at its own tolerance (loose high-k, tight low-k).
     # per_k_tol=None -> per_k_rtol/per_k_atol stay None -> the scalar rtol/atol path
-    # is taken. per_k_tol applies to the kvaerno5 tau path only. The default
+    # is taken. per_k_tol applies to the rodas5p and kvaerno5 tau paths. The default
     # schedule is dropped (set to None) when another solver is selected without an explicit
     # per_k_tol; an explicit per_k_tol with another solver raises ValueError.
-    _PER_K_TOL_SOLVERS = ('kvaerno5',)
-    if per_k_tol is DEFAULT_PER_K_TOL and solver not in _PER_K_TOL_SOLVERS:
-        per_k_tol = None
+    per_k_tol = _resolve_per_k_tol(per_k_tol, solver)
     if per_k_tol is not None:
-        if solver not in _PER_K_TOL_SOLVERS:
-            raise ValueError("This configuration is not available in this release.")
         _missing = {'k_split', 'rtol_lo', 'atol_lo', 'rtol_hi', 'atol_hi'} - set(per_k_tol)
         if _missing:
             raise ValueError(f"per_k_tol missing keys: {sorted(_missing)}")
@@ -1860,24 +2040,23 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
     _vprint(f"  {num_ell} ell-values from {ells_compute[0]} to {ells_compute[-1]}")
     if bessel_tables is None:
         if bessel_xmax is None:
-            chi_max = float(tau0_jax) - float(tau_out_jax[0])
-            bessel_xmax = float(k_fine[-1]) * chi_max + 2.0
+            chi_max = _float_value(tau0_jax) - _float_value(tau_out_jax[0])
+            bessel_xmax = _float_value(k_fine[-1]) * chi_max + 2.0
         (x0_tab, inv_dx_tab, n_x_tab,
          jl_tab, jl1_tab, djl_tab, djl1_tab, _bessel_dx_ret) = _tabulate_jl(
             ells_compute, bessel_xmax, bessel_dx
         )
-        assert _bessel_dx_ret == bessel_dx, '_tabulate_jl dx mismatch'
+        if not (_bessel_dx_ret == bessel_dx):
+            raise AssertionError('_tabulate_jl dx mismatch')
     else:
         (x0_tab, inv_dx_tab, n_x_tab,
          jl_tab, jl1_tab, djl_tab, djl1_tab, _bessel_dx_ret) = bessel_tables
-        assert _bessel_dx_ret == bessel_dx, (
-            f'bessel_tables dx mismatch: tables dx={_bessel_dx_ret}, '
-            f'compute_cls bessel_dx={bessel_dx}'
-        )
-        assert jl_tab.shape[0] == len(ells_compute), (
-            f'bessel_tables n_ell mismatch: tables {jl_tab.shape[0]} rows, '
-            f'expected {len(ells_compute)} (ell_max={params["ell_max"]})'
-        )
+        if not (_bessel_dx_ret == bessel_dx):
+            raise ValueError(f'bessel_tables dx mismatch: tables dx={_bessel_dx_ret}, '
+            f'compute_cls bessel_dx={bessel_dx}')
+        if not (jl_tab.shape[0] == len(ells_compute)):
+            raise ValueError(f'bessel_tables n_ell mismatch: tables {jl_tab.shape[0]} rows, '
+            f'expected {len(ells_compute)} (ell_max={params["ell_max"]})')
 
     # Warn when the Bessel table covers a narrower x_max than required (skipped under tracing).
     if not isinstance(tau0_jax, jax.core.Tracer):
@@ -1926,7 +2105,8 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
                          rhs_concat=rhs_concat, n_ap_steps=n_ap_steps, de_dynamical=de_dynamical, de_model=de_model, curved=curved,
                          time_variable=time_variable,
                          per_k_rtol=per_k_rtol, per_k_atol=per_k_atol,
-                         n_run=params.get('n_run', 0.0), k_interp=k_interp)
+                         n_run=params.get('n_run', 0.0), k_interp=k_interp,
+                         return_status=True)
     if _k_fine_weights is not None:
         _inner_kwargs['k_fine_weights'] = jnp.asarray(_k_fine_weights)
     if los_chi is not None:
@@ -1990,6 +2170,11 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
     # values it produces are shape-identical to the non-bucketed path, so
     # any los_method that consumes (S_j0, S_j1, S_j2, S_E, S_weyl) on the
     # ODE k-grid can use bucketing (trapezoid).
+    # A concrete call with bucketing solves each k-bucket at its own hierarchy truncation; a traced call cannot, so under a
+    # JAX transform the bucketed configuration (parallel_mode 'sequential', or 'auto' resolving to it) is refused rather
+    # than differentiated as a different function. Derivatives are taken with 'chunked' or 'vmap'.
+    if _is_tracing and bucketing and los_method == 'trapezoid':
+        raise ValueError("This configuration is not available in this release.")
     _use_bucketing = (
         bucketing
         and los_method == 'trapezoid'
@@ -2014,9 +2199,9 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         try:
             if parallel_mode == 'vmap':
                 _vmap_kwargs = {k: v for k, v in _inner_kwargs.items() if k not in ('chunk_size', 'y_init_per_k', 'tau_start_override', 'ell_loop', 'los_k_chunk_size')}
-                Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner = _compute_cls_inner_vmap(*_inner_args, **_vmap_kwargs)
+                Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner, _ode_status = _compute_cls_inner_vmap(*_inner_args, **_vmap_kwargs)
             else:
-                Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner = _compute_cls_inner(*_inner_args, **_inner_kwargs)
+                Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner, _ode_status = _compute_cls_inner(*_inner_args, **_inner_kwargs)
         finally:
             _solvers._RODAS5_USE_FP32_LU = _prev_lu_flag
         _sources_weyl_np = sources_weyl_inner  # JAX array under tracing; jnp.asarray in post-step is a no-op
@@ -2077,14 +2262,17 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
             if _cached is not None:
                 _src_tuple, _k_arr_cached, _tau_out_cached = _cached
                 # Cache entry must match the grids just built.
+                # An entry with a non-finite source (written by an earlier release after a solve that stopped early) is not used.
                 if (np.allclose(_k_arr_cached, np.asarray(k_arr), rtol=1e-12) and
-                        np.allclose(_tau_out_cached, np.asarray(tau_out), rtol=1e-12)):
+                        np.allclose(_tau_out_cached, np.asarray(tau_out), rtol=1e-12) and
+                        all(np.all(np.isfinite(_s)) for _s in _src_tuple[:5])):
                     _vprint(f"Loading sources from cache ({source_cache_dir}, key={_cache_key})...")
                     sources_j0 = jnp.asarray(_src_tuple[0])
                     sources_j1 = jnp.asarray(_src_tuple[1])
                     sources_j2 = jnp.asarray(_src_tuple[2])
                     sources_E = jnp.asarray(_src_tuple[3])
                     sources_weyl = jnp.asarray(_src_tuple[4])
+                    _ode_status = jnp.zeros(sources_j0.shape[0], dtype=jnp.int32)   # only complete solves are cached
                     _cache_hit = True
 
         if not _cache_hit:
@@ -2092,7 +2280,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
             t0 = _time.time()
 
             k_arr_np = np.asarray(k_arr)
-            all_j0, all_j1, all_j2, all_E, all_weyl = [], [], [], [], []
+            all_j0, all_j1, all_j2, all_E, all_weyl, all_status = [], [], [], [], [], []
             prev_boundary = 0.0
 
             _target_lmax = lmax if lmax is not None else 25
@@ -2111,9 +2299,9 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
                 _vprint(f"  Bucket lmax={bucket_lmax}: {n_bucket} k-modes "
                       f"({float(k_bucket[0]):.1e} to {float(k_bucket[-1]):.1e})")
 
-                # Per-bucket max_steps.
-                _bucket_max_steps = min(max_steps,
-                                        _BUCKET_MAX_STEPS.get(bucket_lmax, max_steps))
+                # Per-bucket max_steps caps (the Kvaerno5 lanes); the Rodas5P lane takes max_steps as given.
+                _bucket_max_steps = (max_steps if solver == 'rodas5p' else
+                                     min(max_steps, _BUCKET_MAX_STEPS.get(bucket_lmax, max_steps)))
 
                 if _use_pmap:
                     def _solve_one_k_bucket(k, _bucket_lmax=bucket_lmax,
@@ -2122,6 +2310,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
                             k, tau_out_jax, bgv, sp_a, sp_opacity, sp_cs2,
                             sp_vis, sp_exptau,
                             tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                            return_status=True,
                             use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                             logpnu_spline=logpnu_spline,
                             has_massive_nu_pert=has_massive_nu_pert,
@@ -2140,6 +2329,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
                         k_bucket, tau_out_jax,
                         bgv, sp_a, sp_opacity, sp_cs2, sp_vis, sp_exptau,
                         tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                        return_status=True,
                         use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                         logpnu_spline=logpnu_spline,
                         has_massive_nu_pert=has_massive_nu_pert,
@@ -2153,6 +2343,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
                 all_j2.append(src[2])
                 all_E.append(src[3])
                 all_weyl.append(src[4])
+                all_status.append(src[5])
                 prev_boundary = k_boundary
 
             # Concatenate all buckets (already in k-order)
@@ -2161,12 +2352,13 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
             sources_j2 = jnp.concatenate(all_j2, axis=0)
             sources_E = jnp.concatenate(all_E, axis=0)
             sources_weyl = jnp.concatenate(all_weyl, axis=0)
+            _ode_status = jnp.concatenate(all_status, axis=0)
             sources_j0.block_until_ready()
             t1 = _time.time()
             _vprint(f"  Sources computed in {t1-t0:.1f}s ({nk} k-modes, bucketed)")
 
-            # --- Save to cache for later calls ---
-            if source_cache_dir is not None:
+            # --- Save to cache for later calls (a solve that did not complete is never written) ---
+            if source_cache_dir is not None and bool(np.all(np.asarray(_ode_status) == 0)):
                 try:
                     _saved_path = save_sources(
                         source_cache_dir, _cache_key,
@@ -2218,8 +2410,8 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
             rtol=rtol, atol=atol, max_steps=max_steps,
             adjoint=adjoint, lmax=lmax, chunk_size=chunk_size,
             channel_mask=channel_mask, de_dynamical=de_dynamical, de_model=de_model, curved=curved,
-            solver_name=solver)
-        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = sources
+            solver_name=solver, return_status=True)
+        sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _ode_status = sources
         sources_j0.block_until_ready()
         t1 = _time.time()
         _vprint(f"  Sources computed in {t1-t0:.1f}s ({nk} k-modes, batched)")
@@ -2249,7 +2441,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         _vprint(f"Running chunked vmap pipeline ({_solver_label}, chunk_size={chunk_size})...")
         t0 = _time.time()
         _inner_jit = _compute_cls_inner_jit_fp32lu if lu_precision == "fp32" else _compute_cls_inner_jit
-        Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner = _inner_jit(*_inner_args, **_inner_kwargs)
+        Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner, _ode_status = _inner_jit(*_inner_args, **_inner_kwargs)
         Dl_TT.block_until_ready()
         _sources_weyl_np = sources_weyl_inner
         t1 = _time.time()
@@ -2260,7 +2452,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         t0 = _time.time()
         _vmap_kwargs = {k: v for k, v in _inner_kwargs.items() if k not in ('chunk_size', 'y_init_per_k', 'tau_start_override', 'ell_loop', 'los_k_chunk_size')}
         _vmap_jit = _compute_cls_inner_vmap_jit_fp32lu if lu_precision == "fp32" else _compute_cls_inner_vmap_jit
-        Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner = _vmap_jit(*_inner_args, **_vmap_kwargs)
+        Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner, _ode_status = _vmap_jit(*_inner_args, **_vmap_kwargs)
         Dl_TT.block_until_ready()
         _sources_weyl_np = sources_weyl_inner
         t1 = _time.time()
@@ -2277,6 +2469,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
                     k, tau_out_jax, bgv, sp_a, sp_opacity, sp_cs2,
                     sp_vis, sp_exptau,
                     tau0_jax, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
+                    return_status=True,
                     use_rodas5=use_rodas5, solver_name=solver_name, logrhonu_spline=logrhonu_spline,
                     logpnu_spline=logpnu_spline,
                     has_massive_nu_pert=has_massive_nu_pert,
@@ -2287,7 +2480,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
 
             sources = pmap_over_k(_solve_one_k_full, k_arr_jax, _n_devices,
                                   chunk_size=chunk_size if chunk_size > 1 else None)
-            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl = sources
+            sources_j0, sources_j1, sources_j2, sources_E, sources_weyl, _ode_status = sources
             sources_j0.block_until_ready()
             t1 = _time.time()
             _vprint(f"  Sources computed in {t1-t0:.1f}s ({nk} k-modes)")
@@ -2314,11 +2507,16 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
             _vprint(f"Running JIT-compiled pipeline ({_solver_label}, evolution + LOS + assembly)...")
             t0 = _time.time()
             _inner_jit = _compute_cls_inner_jit_fp32lu if lu_precision == "fp32" else _compute_cls_inner_jit
-            Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner = _inner_jit(*_inner_args, **_inner_kwargs)
+            Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, sources_weyl_inner, _ode_status = _inner_jit(*_inner_args, **_inner_kwargs)
             Dl_TT.block_until_ready()
             _sources_weyl_np = sources_weyl_inner
             t1 = _time.time()
             _vprint(f"  Pipeline complete in {t1-t0:.1f}s ({nk} k-modes, {num_ell} ell-values)")
+
+    # Status of the ODE solves, one code per k-mode (0 complete, 1 max_steps reached, 2 step size too small, 3 other
+    # failure); the sources of a mode that did not complete are NaN. Called directly (concrete status) this raises; under
+    # jax.jit, jax.vmap or a derivative transform the NaN stands and 'solver_status' says why.
+    _raise_if_failed(_ode_status, k=k_arr_jax, tracing=_is_tracing)
 
     # --- Lensing C_L^{phi phi} post-process ---
     # lens_method is orthogonal to los_method:
@@ -2328,17 +2526,18 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
 
     if lens_method == 'limber_hybrid':
         sources_weyl_for_limber = jnp.asarray(_sources_weyl_np)
-        # The Limber phi-phi post-process uses the fine k-grid with interpolated sources.
+        # The Limber phi-phi post-process interpolates the sources from the ODE k-grid to _k_limber_nodes.
         if sources_weyl_for_limber.shape[0] != k_fine_jax.shape[0]:
             _lnk_ode_for_lim = jnp.log(k_arr_jax)
-            _lnk_fine_for_lim = jnp.log(k_fine_jax)
+            _k_limber = jnp.asarray(_k_limber_nodes)
+            _lnk_fine_for_lim = jnp.log(_k_limber)
             def _interp_one_tau(col):
                 return _k_interp_col(k_interp, _lnk_fine_for_lim, _lnk_ode_for_lim, col)
             _sources_weyl_in_t = jnp.swapaxes(sources_weyl_for_limber, 0, 1)
             # chunked map over n_tau on swapped layout
             _sources_weyl_out_t = _chunked_map(_interp_one_tau, _sources_weyl_in_t, 200)
             sources_weyl_for_limber = jnp.swapaxes(_sources_weyl_out_t, 0, 1)
-            _k_for_limber = k_fine_jax
+            _k_for_limber = _k_limber
         else:
             _k_for_limber = k_arr_jax
         _vprint(f"  Limber-hybrid C_L^phiphi (L_switch={limber_l_switch}, "
@@ -2370,6 +2569,7 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
     # not change the scalar channels.
     # ================================================================
     Dl_BB = jnp.zeros_like(Dl_TT)
+    _tensor_status = jnp.int32(0)
     if _tensors_on:
         try:
             from gravitax.tensors import compute_tensor_cls, build_tensor_grids
@@ -2382,9 +2582,11 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         # path). None -> build per-call (the single-cosmology default).
         _ten_grids = tensor_grids if tensor_grids is not None else \
             build_tensor_grids(bg, params, l_tensor_max=_l_ten)
-        ten_tt, ten_te, ten_ee, ten_bb = compute_tensor_cls(
+        ten_tt, ten_te, ten_ee, ten_bb, _ten_status = compute_tensor_cls(
             bg, thermo, params, ells_all_f, _ten_grids, adjoint=_ten_adjoint,
-            chunk_size=chunk_size)
+            chunk_size=chunk_size, return_status=True)
+        _raise_if_failed(_ten_status, tracing=_is_tracing)
+        _tensor_status = _ten_status
         Dl_TT = Dl_TT + ten_tt
         Dl_TE = Dl_TE + ten_te
         Dl_EE = Dl_EE + ten_ee
@@ -2402,6 +2604,10 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
         'ells_compute': ells_compute,   # multipoles integrated explicitly
         'Delta_T': Delta_T, 'Delta_E': Delta_E,   # T and E transfer: one row per multipole, columns follow k_fine
         'lens_method': _lens_method_used,
+        # 0.0 complete; 1.0 max_steps reached; 2.0 step size too small; 3.0 other failure: the worst over the k-modes, the
+        # recombination solve and the tensor modes. A float, so that jax.jacfwd of the whole dict works.
+        'solver_status': jnp.maximum(jnp.maximum(_worst_status(_ode_status), _worst_status(_tensor_status)),
+                                     _worst_status(thermo.get('solver_status', 0.0))),
     }
     if return_intermediates:
         if _intermediates_sources is not None:
@@ -2424,9 +2630,9 @@ def compute_cls(bg, thermo, params, N_k_ode=160, N_k_fine=4000, N_tau=1400,
 
 
 def compute_cls_batch(param_list, N_k_ode=400, N_k_fine=4000, N_tau=2000,
-                      solver='rodas5p', rtol=1e-5, atol=1e-8, max_steps=32768,
+                      solver='rodas5p', rtol=1e-5, atol=1e-8, max_steps=262144,
                       lmax=None, bessel_xmax=None,
-                      bessel_dx: float = 0.01, bessel_tables=None):
+                      bessel_dx: float = 0.1, bessel_tables=None):
     """Batch-evaluate C_ell for multiple cosmologies using jax.vmap.
 
     Pre-computation (background, thermodynamics, grids) is done serially
@@ -2458,6 +2664,9 @@ def compute_cls_batch(param_list, N_k_ode=400, N_k_fine=4000, N_tau=2000,
         'Dl_EE' : (batch, nell) array
         'Dl_TE' : (batch, nell) array
         'Dl_pp' : (batch, nell) array
+        'solver_status' : (batch,) float64 array. 0.0 complete, 1.0 max_steps reached, 2.0 step size too small,
+            3.0 other solver failure. The spectra of a row with a status other than 0.0 are NaN. This function does not
+            raise on a failed solve.
     """
     from gravitax.background import compute_background
     from gravitax.thermodynamics import compute_thermodynamics
@@ -2480,7 +2689,7 @@ def compute_cls_batch(param_list, N_k_ode=400, N_k_fine=4000, N_tau=2000,
     for i, params in enumerate(param_list):
         _vprint(f"  Pre-computing cosmology {i+1}/{batch_size}...")
         bg_i = compute_background(params)
-        thermo_i = compute_thermodynamics(bg_i, params)
+        thermo_i = compute_thermodynamics(bg_i, params, raise_on_failure=False)
         pgrid_i = tabulate_perturbation_inputs(bg_i, thermo_i)
         all_bg.append(bg_i)
         all_thermo.append(thermo_i)
@@ -2527,18 +2736,17 @@ def compute_cls_batch(param_list, N_k_ode=400, N_k_fine=4000, N_tau=2000,
          jl_tab, jl1_tab, djl_tab, djl1_tab, _bessel_dx_ret) = _tabulate_jl(
             ells_compute, bessel_xmax, bessel_dx
         )
-        assert _bessel_dx_ret == bessel_dx, '_tabulate_jl dx mismatch'
+        if not (_bessel_dx_ret == bessel_dx):
+            raise AssertionError('_tabulate_jl dx mismatch')
     else:
         (x0_tab, inv_dx_tab, n_x_tab,
          jl_tab, jl1_tab, djl_tab, djl1_tab, _bessel_dx_ret) = bessel_tables
-        assert _bessel_dx_ret == bessel_dx, (
-            f'bessel_tables dx mismatch: tables dx={_bessel_dx_ret}, '
-            f'compute_cls_batch bessel_dx={bessel_dx}'
-        )
-        assert jl_tab.shape[0] == len(ells_compute), (
-            f'bessel_tables n_ell mismatch: tables {jl_tab.shape[0]} rows, '
-            f'expected {len(ells_compute)} (ell_max={params0["ell_max"]})'
-        )
+        if not (_bessel_dx_ret == bessel_dx):
+            raise ValueError(f'bessel_tables dx mismatch: tables dx={_bessel_dx_ret}, '
+            f'compute_cls_batch bessel_dx={bessel_dx}')
+        if not (jl_tab.shape[0] == len(ells_compute)):
+            raise ValueError(f'bessel_tables n_ell mismatch: tables {jl_tab.shape[0]} rows, '
+            f'expected {len(ells_compute)} (ell_max={params0["ell_max"]})')
 
     _loaded_x_max = x0_tab + (n_x_tab - 1) / inv_dx_tab
     _required_x_max = float(k_fine[-1]) * (float(pgrid0['tau0']) - float(tau_out[0])) + 2.0
@@ -2588,7 +2796,7 @@ def compute_cls_batch(param_list, N_k_ode=400, N_k_fine=4000, N_tau=2000,
     def _single(bg_vec, sp_a, sp_opacity, sp_cs2, sp_vis, sp_exptau,
                 tau0, tau_star, grhornomass, grhob, grhoc, grho_rad,
                 logrhonu_spline, logpnu_spline, A_s, n_s, n_run):
-        return _compute_cls_inner(
+        out = _compute_cls_inner(
             k_arr_jax, tau_out_jax, k_fine_jax, lnk_fine,
             bg_vec, sp_a, sp_opacity, sp_cs2, sp_vis, sp_exptau,
             tau0, tau_star, grhornomass, grhob, grhoc, grho_rad,
@@ -2601,12 +2809,14 @@ def compute_cls_batch(param_list, N_k_ode=400, N_k_fine=4000, N_tau=2000,
             logpnu_spline=logpnu_spline,
             has_massive_nu_pert=has_massive_nu_pert,
             rtol=rtol, atol=atol, max_steps=max_steps,
-            lmax=lmax, n_run=n_run)[:6]  # drop sources_weyl (7th output)
+            lmax=lmax, n_run=n_run, return_status=True)
+        # drop sources_weyl (7th output); the worst status over the k-modes of this cosmology
+        return (*out[:6], jnp.max(out[7]))
 
     _vprint(f"Running vmapped pipeline ({batch_size} cosmologies)...")
     t0 = _time.time()
     # vmap over all per-cosmology inputs
-    Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E = jax.vmap(_single)(
+    Dl_TT, Dl_EE, Dl_TE, Dl_pp, Delta_T, Delta_E, _ode_status = jax.vmap(_single)(
         batched_bg_vec, batched_sp_a, batched_sp_opacity, batched_sp_cs2,
         batched_sp_vis, batched_sp_exptau,
         batched_tau0, batched_tau_star,
@@ -2624,4 +2834,8 @@ def compute_cls_batch(param_list, N_k_ode=400, N_k_fine=4000, N_tau=2000,
         'Dl_EE': Dl_EE,
         'Dl_TE': Dl_TE,
         'Dl_pp': Dl_pp,
+        # (batch,) float64: 0.0 complete, 1.0 max_steps reached, 2.0 step size too small, 3.0 other failure (the worst over
+        # the k-modes and the recombination solve of each cosmology). The batch never raises: a failed row is NaN.
+        'solver_status': jnp.maximum(_ode_status.astype(jnp.float64),
+                                     jnp.array([float(th.get('solver_status', 0.0)) for th in all_thermo])),
     }

@@ -308,11 +308,13 @@ def kfine_trapezoid(k_min, k_max, step, k_turn=0.01, n_nodes=None):
     sum_i w_i f(k_i) approximates int f dln k (the end weights are halved). n_nodes (default None) fixes the node count
     instead (the step follows; e.g. a multiple of the line of sight's fine-k chunk, which pads the last chunk otherwise)."""
     k_min, k_max, step, k_turn = float(k_min), float(k_max), float(step), float(k_turn)
-    assert 0.0 < k_min < k_max and step > 0.0 and k_turn > 0.0, (k_min, k_max, step, k_turn)
+    if not (0.0 < k_min < k_max and step > 0.0 and k_turn > 0.0):
+        raise AssertionError((k_min, k_max, step, k_turn))
     u = lambda k: k + k_turn * np.log(k)
     u0, u1 = u(k_min), u(k_max)
     n = int(np.ceil((u1 - u0) / step)) if n_nodes is None else int(n_nodes) - 1
-    assert n >= 2, n
+    if not (n >= 2):
+        raise AssertionError(n)
     u_span = u1 - u0
     du = u_span / n
     ut = u0 + du * np.arange(n + 1)

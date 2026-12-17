@@ -15,6 +15,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 import diffrax
+from gravitax.solver_status import diffeqsolve as _diffeqsolve
 import equinox as eqx
 
 from gravitax.constants import (
@@ -31,12 +32,6 @@ from gravitax.constants import (
 from gravitax.background import (tabulate_background, grhoa2, dtauda, hubble, conformal_time, sound_horizon,
                                   nu_background, conformal_time_cumulative)
 
-# Conformal time on the thermodynamics grid by one cumulative integral.
-_TAU_CUMULATIVE = True
-# Reionization root find (opt-in; same arithmetic). _REION_SEARCH = 'scan_unrolled' avoids a while loop in the
-# search (identical index); _REION_BISECT_UNROLL = 60 unrolls the bisection itself (1 = the default fori_loop).
-_REION_SEARCH = 'scan'
-_REION_BISECT_UNROLL = 1
 # The root find itself (opt-in): 'bisect' (60 sequential steps, the default) or 'grid_newton' (vectorised bracket on
 # _REION_ROOT_K points + _REION_ROOT_NEWTON Newton steps); the IFT Newton correction after it is unchanged.
 _REION_ROOT = 'bisect'
@@ -109,6 +104,7 @@ def _interp_at(i, x, xp, fp):
 _SHARED_KNOT_SPLINES = False
 from gravitax.spline import CubicSpline
 from gravitax import spline as _spline_mod
+from gravitax.solver_status import _solve_lane, _worst_status, _raise_if_failed
 from gravitax.utils import gauss_legendre_quad, GL_NODES_128_NP, GL_WEIGHTS_128_NP
 
 
@@ -326,13 +322,13 @@ def _segscan_rodas5p_step(rhs_fn, z0, dz, y0, solve=None):
     (dz < 0: the scan runs downward in z). The step is the Rodas5P step: Jacobian and df/dz by automatic differentiation inside the step (3x3), 8 stages sharing one
     W = I - dz gamma J, no error control (the step sizes are the pre-scheduled nodes of _segscan_nodes).
     ``solve`` ('lu' | 'cramer', default _SEGSCAN_SOLVE) picks the 3x3 solver: 'lu' is the default
-    (``rodas5p_advance``); 'cramer' passes _solve3's cofactor solve through the ``solve_w=`` hook (same
+    (one LU factorisation per step); 'cramer' passes _solve3's cofactor solve through the ``solve_w=`` hook (same
     method)."""
-    from gravitax._gradsolve_rodas5p_step import rodas5p_advance, rodas5p_stages_and_error
+    from gradsolve.solvers.rodas5p_step import lu_solve_w, rodas5p_stages_and_error
     method = _SEGSCAN_SOLVE if solve is None else solve
     f = lambda z, y, _p: rhs_fn(z, y)  # noqa: E731
     if method == 'lu':
-        return rodas5p_advance(f, z0, y0, dz, None)
+        return rodas5p_stages_and_error(f, z0, y0, dz, None, solve_w=lu_solve_w)[0]
     if method == 'cramer':
         return rodas5p_stages_and_error(f, z0, y0, dz, None, solve_w=lambda W: _solve3(W, 'cramer'))[0]
     raise ValueError(f"segscan solve must be 'lu' or 'cramer', got {method!r}")
@@ -379,8 +375,6 @@ def _segscan_nodes(z_start, z_end, n_segments, he_amp=0.0, he_zc=2400.0,
     return jnp.interp(jnp.linspace(0.0, 1.0, n_segments + 1), cdf, zz)
 
 
-# lax.scan unroll factor of the fixed-step recombination scan. 1 = no unrolling.
-_SEGSCAN_UNROLL = 1
 
 
 def _segscan_solve(rhs_fn, z_start, z_end, y0, n_segments, he_amp=0.0,
@@ -407,7 +401,7 @@ def _segscan_scan(rhs_fn, z0s, dzs, y0):
         y1 = _segscan_rodas5p_step(rhs_fn, zd[0], zd[1], y)
         return y1, y1
 
-    return jax.lax.scan(scan_body, y0, jnp.stack([z0s, dzs], axis=1), unroll=_SEGSCAN_UNROLL)
+    return jax.lax.scan(scan_body, y0, jnp.stack([z0s, dzs], axis=1))
 
 
 # Derivative route of the fixed-step recombination scan.
@@ -459,11 +453,6 @@ def _segscan_assoc_jvp(f, primals, tangents):
     return ys, dys
 
 
-# T_mat floor. The right-hand side floors T_mat at 0.5 K before evaluating anything.
-# True: the linear temperature terms (adiabatic 2T/(1+z) and Compton (T - T_rad)) use the raw y[2] (T stays positive
-# by construction); the floor stays inside the rate coefficients (T^-0.6, exp(-E/kT)) only. False: the floor also
-# enters the linear terms. Default True.
-_TMAT_FLOOR_RATES_ONLY = True
 
 
 # Helium-branch guards (triplet threshold 1e-150, Boltzmann exponent clip 300).
@@ -714,11 +703,13 @@ def recfast_rhs_point(z, y, T_cmb, f_He, Nnow, H0_SI, omega_m, z_eq, grhoa2_of_a
 
     Scalars: T_cmb [K], f_He, Nnow [m^-3], H0_SI [s^-1], omega_m, z_eq; `grhoa2_of_a(a)` = 8 pi G rho a^4
     [Mpc^-2]; z is clipped to [z_lo, z_hi]. `he_fit` is a static bool selecting the refitted constants (Lewis et al.
-    2026) and the helium correction `_he_fit_correction`. `tmat_floor_rates_only` = None reads the module default
-    `_TMAT_FLOOR_RATES_ONLY`.
+    2026) and the helium correction `_he_fit_correction`. `tmat_floor_rates_only` (None = True): the right-hand side
+    floors T_mat at 0.5 K; True keeps the linear temperature terms (adiabatic 2T/(1+z) and Compton (T - T_rad)) on the raw
+    y[2] (T stays positive by construction), the floor acting inside the rate coefficients (T^-0.6, exp(-E/kT)) only;
+    False puts the floor in the linear terms too.
     """
     if tmat_floor_rates_only is None:
-        tmat_floor_rates_only = _TMAT_FLOOR_RATES_ONLY
+        tmat_floor_rates_only = True
 
     # Clamp z to the solve domain [z_end, z_ode_start] (0..2800; both closed over by the caller).
     # Identity on every step of the undivided solve and of both `recomb_split` segments.
@@ -728,7 +719,7 @@ def recfast_rhs_point(z, y, T_cmb, f_He, Nnow, H0_SI, omega_m, z_eq, grhoa2_of_a
     x_H = jnp.maximum(y[0], 0.0)
     x_He = jnp.maximum(y[1], 0.0)
     T_m = jnp.maximum(y[2], 0.5)
-    T_m_lin = y[2] if tmat_floor_rates_only else T_m      # see _TMAT_FLOOR_RATES_ONLY (bounded below, after T_r)
+    T_m_lin = y[2] if tmat_floor_rates_only else T_m      # see tmat_floor_rates_only (bounded below, after T_r)
     x_e = x_H + f_He * x_He
     T_r = T_cmb * (1 + z)
     if tmat_floor_rates_only:
@@ -780,8 +771,7 @@ def recfast_rhs_point(z, y, T_cmb, f_He, Nnow, H0_SI, omega_m, z_eq, grhoa2_of_a
 # where Saha is used). Modes: 'saha_0.9', 'none' (ODE everywhere
 # below 2800), 'fixed_z' (Saha for z > _HE_OVERRIDE_Z, a fixed redshift), 'blend' (smooth weight
 # sigmoid((saha_He1_point - 0.9) / _HE_OVERRIDE_W)).
-# Default 'none'.
-_HE_OVERRIDE = 'none'
+# Default 'none' (rec_stitch's he_override=None).
 _HE_OVERRIDE_Z = 2630.0
 _HE_OVERRIDE_W = 0.01
 _REC_Z_ARR_NP = np.linspace(10000.0, 0.0, 40001)
@@ -794,10 +784,10 @@ def rec_stitch(ys, T_cmb, f_He, Nnow, he_override=None, xe_pre=None):
     the He++/He+ Saha value for 5000 < z <= 8000, x_e = 1 + f_He for 2800 < z <= 5000), the ODE output at
     z <= 2800, optionally replaced by the Saha-He1 value there according to the helium override mode
     (module default 'none': the ODE output is used everywhere at z <= 2800). Shared by
-    the CPU and GPU routes. he_override None reads the module default _HE_OVERRIDE.
+    the CPU and GPU routes. he_override None means 'none'.
     xe_pre: None (the analytic Saha stages above 2800, the default) or a ready-made x_e on z_arr[:28800] that
     replaces them."""
-    mode = _HE_OVERRIDE if he_override is None else he_override
+    mode = 'none' if he_override is None else he_override
     z_arr = jnp.asarray(_REC_Z_ARR_NP)
     z_ode_start_idx = _REC_Z_ODE_START_IDX
     z_ode_start = z_arr[z_ode_start_idx]
@@ -857,8 +847,12 @@ def _compute_recombination_impl(bg, params, rec_rtol=1e-5, rec_atol=1e-8,
                                 rec_max_steps=1_000_000, rec_solver='kvaerno5',
                                 recombination='recfast', controller_preset=None,
                                 _return_stats=False, recomb_split=None,
-                                _return_rhs=False, recomb_segscan=None):
+                                _return_rhs=False, recomb_segscan=None, return_status=False):
     """Integrate the ionisation history x_e(z) with the RECFAST equations.
+
+    With return_status=True the status of the adaptive solve(s) is appended to the returned tuple (z, x_e, T_mat, status;
+    an int32 scalar: 0 complete, 1 max_steps reached, 2 step size too small, 3 other failure). Where it is not 0 the
+    arrays are NaN. A fixed-step segmented scan has no adaptive solve: its status is 0.
 
     recombination='recfast' (default) uses the standard RECFAST right-hand side.
 
@@ -1018,13 +1012,14 @@ def _compute_recombination_impl(bg, params, rec_rtol=1e-5, rec_atol=1e-8,
         saveat = diffrax.SaveAt(ts=z_arr[z_ode_start_idx:])
         _ctrl_kwargs, _dt0 = _ctrl_kwargs_and_dt0(controller_preset, -1.0)
         controller = diffrax.PIDController(**_ctrl_kwargs)
-        sol = diffrax.diffeqsolve(
+        sol, _rec_status = _solve_lane(_diffeqsolve(
             term, solver, t0=z_ode_start, t1=z_end,
             dt0=_dt0, y0=y0_rec, saveat=saveat,
             stepsize_controller=controller, args=None,
             max_steps=rec_max_steps,
             adjoint=diffrax.DirectAdjoint(),
-        )
+            throw=False,
+        ))
         ys = sol.ys  # shape (40001 - 28800, 3) = (11201, 3)
         _final_stats = sol.stats
     elif _segscan_cfg is not None:
@@ -1065,6 +1060,7 @@ def _compute_recombination_impl(bg, params, rec_rtol=1e-5, rec_atol=1e-8,
             _prefix_ys = None
             _prefix_stats = {'num_steps': 0, 'num_accepted_steps': 0,
                              'num_rejected_steps': 0}
+            _rec_status = jnp.int32(0)
         else:
             # Prefix [z_ode_start, z_saha_end]: SAME adaptive solver/tolerance/
             # controller as the undivided solve (the genuinely stiff He front) --
@@ -1072,13 +1068,14 @@ def _compute_recombination_impl(bg, params, rec_rtol=1e-5, rec_atol=1e-8,
             # convention as recomb_split's segment 1.
             _ctrl_kwargs_pre, _dt0_pre = _ctrl_kwargs_and_dt0(controller_preset, -1.0)
             saveat_pre = diffrax.SaveAt(ts=z_arr[z_ode_start_idx:_z_saha_end_idx + 1])
-            sol_pre = diffrax.diffeqsolve(
+            sol_pre, _rec_status = _solve_lane(_diffeqsolve(
                 term, solver, t0=z_ode_start, t1=z_saha_end_val,
                 dt0=_dt0_pre, y0=y0_rec, saveat=saveat_pre,
                 stepsize_controller=diffrax.PIDController(**_ctrl_kwargs_pre), args=None,
                 max_steps=rec_max_steps,
                 adjoint=diffrax.DirectAdjoint(),
-            )
+                throw=False,
+            ))
             y0_segscan = sol_pre.ys[-1]
             _prefix_ys = sol_pre.ys[:-1]
             _prefix_stats = sol_pre.stats
@@ -1156,13 +1153,14 @@ def _compute_recombination_impl(bg, params, rec_rtol=1e-5, rec_atol=1e-8,
         # (the top-level kwarg) still governs this segment.
         _ctrl_kwargs_1, _dt0_1 = _ctrl_kwargs_and_dt0(controller_preset, -1.0)
         saveat_1 = diffrax.SaveAt(ts=z_arr[z_ode_start_idx:_z_split_idx + 1])
-        sol1 = diffrax.diffeqsolve(
+        sol1, _status1 = _solve_lane(_diffeqsolve(
             term, solver, t0=z_ode_start, t1=z_split_val,
             dt0=_dt0_1, y0=y0_rec, saveat=saveat_1,
             stepsize_controller=diffrax.PIDController(**_ctrl_kwargs_1), args=None,
             max_steps=rec_max_steps,
             adjoint=diffrax.DirectAdjoint(),
-        )
+            throw=False,
+        ))
 
         # Segment 2: [z_split, 0], warm-started from segment 1's endpoint, own
         # (optionally looser) controller via `recomb_split['controller_preset']`.
@@ -1172,13 +1170,15 @@ def _compute_recombination_impl(bg, params, rec_rtol=1e-5, rec_atol=1e-8,
             _split_cfg.get('controller_preset', None),
             _split_cfg.get('dt0_seg2', -1.0))
         saveat_2 = diffrax.SaveAt(ts=z_arr[_z_split_idx:])
-        sol2 = diffrax.diffeqsolve(
+        sol2, _status2 = _solve_lane(_diffeqsolve(
             term, solver, t0=z_split_val, t1=z_end,
             dt0=_dt0_2, y0=sol1.ys[-1], saveat=saveat_2,
             stepsize_controller=diffrax.PIDController(**_ctrl_kwargs_2), args=None,
             max_steps=rec_max_steps,
             adjoint=diffrax.DirectAdjoint(),
-        )
+            throw=False,
+        ))
+        _rec_status = jnp.maximum(_status1, _status2)
 
         # Drop segment 1's last point (== segment 2's first point, z_split
         # itself) to avoid double-counting; matches the undivided solve's
@@ -1196,16 +1196,17 @@ def _compute_recombination_impl(bg, params, rec_rtol=1e-5, rec_atol=1e-8,
 
     z_out, xe_out, T_mat_out = rec_stitch(ys, t_photon_today, helium_per_h, n_h_today)
 
+    _out = (z_out, xe_out, T_mat_out, _rec_status) if return_status else (z_out, xe_out, T_mat_out)
     if _return_stats:
-        return (z_out, xe_out, T_mat_out), _final_stats
-    return z_out, xe_out, T_mat_out
+        return _out, _final_stats
+    return _out
 
 
 def solve_recombination_history(bg, params, rec_rtol=1e-5, rec_atol=1e-8,
                           rec_max_steps=1_000_000, rec_solver='kvaerno5',
                           recombination='recfast',
                           controller_preset=None, recomb_split=None,
-                          recomb_segscan=None):
+                          recomb_segscan=None, return_status=False):
     """Solve the ionisation history x_e(z) with RECFAST (default) or with the refitted RECFAST constants
     (recombination='recfast_he_fit', Lewis et al. 2026).
 
@@ -1222,11 +1223,15 @@ def solve_recombination_history(bg, params, rec_rtol=1e-5, rec_atol=1e-8,
         See `_resolve_recomb_split`.
 
     recomb_segscan : None | dict, optional. Opt-in fixed-step segmented-scan recombination solve.
-        Default None. See `_resolve_recomb_segscan`."""
+        Default None. See `_resolve_recomb_segscan`.
+
+    return_status : bool
+        True appends the status of the adaptive solve(s) to the returned tuple (int32 scalar: 0 complete, 1 max_steps
+        reached, 2 step size too small, 3 other failure); the arrays are NaN where it is not 0."""
     return _compute_recombination_impl(bg, params, rec_rtol, rec_atol,
                                        rec_max_steps, rec_solver, recombination,
                                        controller_preset, recomb_split=recomb_split,
-                                       recomb_segscan=recomb_segscan)
+                                       recomb_segscan=recomb_segscan, return_status=return_status)
 
 
 _VIS_PEAK_HALF = 16      # least-squares parabola over 2*16+1 samples (dz = 0.25: z_star +- 4)
@@ -1361,7 +1366,8 @@ _REION_WIN_DZ = 0.025      # 20 nodes per tanh width (dz = 0.5); the coarse reco
 _REION_WIN_NODES = np.linspace(_REION_WIN_Z_HI, 0.0, int(round(_REION_WIN_Z_HI / _REION_WIN_DZ)) + 1)
 _COARSE_Z = np.linspace(10000.0, 0.0, 40001)      # solve_recombination_history's grid (z_start, z_end, nz = 40000)
 _COARSE_TAIL = int(round(_REION_WIN_Z_HI / (_COARSE_Z[0] - _COARSE_Z[1]))) + 1   # coarse points with z <= 35
-assert _COARSE_Z[-_COARSE_TAIL] == _REION_WIN_Z_HI and _COARSE_Z[-_COARSE_TAIL - 1] > _REION_WIN_Z_HI
+if not (_COARSE_Z[-_COARSE_TAIL] == _REION_WIN_Z_HI and _COARSE_Z[-_COARSE_TAIL - 1] > _REION_WIN_Z_HI):
+    raise AssertionError
 _WIN_IDX = np.searchsorted(_COARSE_Z[::-1], _REION_WIN_NODES, side='right').astype(np.int32)   # _REION_LOOPFREE
 _Z_CANON_UP = np.concatenate([_COARSE_Z[:-_COARSE_TAIL], _REION_WIN_NODES])[::-1].copy()       # the windowed grid, ascending
 _Z_CANON_TABLE = _bucket_table(_Z_CANON_UP)
@@ -1375,7 +1381,8 @@ def _reion_fixed_window(z_arr, xe_arr, Tmat_rec):
     if z_arr.shape[0] != _COARSE_Z.shape[0]:
         return z_arr, xe_arr, Tmat_rec
     if not isinstance(z_arr, jax.core.Tracer):
-        assert np.array_equal(np.asarray(z_arr), _COARSE_Z), "unexpected recombination z grid"
+        if not (np.array_equal(np.asarray(z_arr), _COARSE_Z)):
+            raise AssertionError("unexpected recombination z grid")
     zc_up = jnp.asarray(_COARSE_Z[::-1])
     zw = jnp.asarray(_REION_WIN_NODES)
     xe = jnp.asarray(xe_arr); T = jnp.asarray(Tmat_rec)
@@ -1468,7 +1475,7 @@ def compute_thermodynamics(bg, params, recomb_data=None, z_re_fixed=None,
                            input_tau_reion=True, controller_preset=None,
                            recomb_split=None, recomb_segscan=None,
                            recomb_precision='default', *,
-                           tag_provenance=False):
+                           tag_provenance=False, raise_on_failure=True):
     """Assemble the thermal-history tables: opacity, optical depth and visibility function.
 
     The visibility function is g(eta) = kappa_dot * e^{-tau}. It is the probability density, in conformal time, for
@@ -1530,6 +1537,14 @@ def compute_thermodynamics(bg, params, recomb_data=None, z_re_fixed=None,
         i.e. what the caller passed, not the value the default injects internally:
         ``recomb_segscan`` is recorded as ``None`` for a bare default (the caller did not
         override) even though the solve runs segscan. Purely additive/read-only.
+    raise_on_failure : bool, keyword-only, optional
+        Default True: an adaptive recombination solve that stops before the end of the integration raises RuntimeError
+        when its status is a concrete array (not under jax.jit, jax.vmap or a derivative transform). False never raises;
+        the tables are NaN and ``'solver_status'`` says why.
+
+    The returned dict has the key ``'solver_status'``: a float64 scalar, 0.0 when the recombination solve completed,
+    1.0 when it reached max_steps, 2.0 when its step size became too small, 3.0 for any other failure (always 0.0 for the
+    fixed-step default and for a precomputed ``recomb_data``).
     """
     # The DEFAULT recombination is the full-scan segscan (CL_SAFE_RECOMB_SEGSCAN_FULL).
     # recomb_precision='reference'/'high' selects the adaptive solve. An explicit recomb_segscan / recomb_split,
@@ -1552,11 +1567,12 @@ def compute_thermodynamics(bg, params, recomb_data=None, z_re_fixed=None,
     # so the else branch is differentiable too.
     if recomb_data is not None:
         z_arr, xe_arr, Tmat_rec = recomb_data
+        _rec_status = jnp.int32(0)
     else:
-        z_arr, xe_arr, Tmat_rec = solve_recombination_history(
+        z_arr, xe_arr, Tmat_rec, _rec_status = solve_recombination_history(
             bg, params, recombination=params.get('recombination', 'recfast'),
             controller_preset=controller_preset,
-            recomb_split=recomb_split, recomb_segscan=recomb_segscan)
+            recomb_split=recomb_split, recomb_segscan=recomb_segscan, return_status=True)
         # Only traced histories can carry a derivative: the concrete path is left untouched.
         if (recomb_segscan is not None and _massive_neutrinos_for_guard(params)
                 and any(isinstance(x, jax.core.Tracer) for x in (z_arr, xe_arr, Tmat_rec))):
@@ -1598,8 +1614,7 @@ def compute_thermodynamics(bg, params, recomb_data=None, z_re_fixed=None,
                     else jnp.searchsorted(z_up, z_win_top, side='right', method='compare_all'))
             x_e_freeze = _interp_at(i_fr, z_win_top, z_up, xe_up)
         else:
-            x_e_freeze = (jnp.interp(z_win_top, z_up, xe_up) if _REION_SEARCH == 'scan'
-                          else _interp_search(z_win_top, z_up, xe_up, _REION_SEARCH))
+            x_e_freeze = jnp.interp(z_win_top, z_up, xe_up)
         return _xe_reion(jnp, z_eval, z_re, x_e_freeze, f_re, f_He, _knobs)
 
     # Reionization optical depth for a given z_re (forward evaluation, fully differentiable).
@@ -1663,11 +1678,7 @@ def compute_thermodynamics(bg, params, recomb_data=None, z_re_fixed=None,
                 z_n = jnp.clip(z_n - f_n / jnp.where(df_n != 0, df_n, 1.0), za, zb)
             z_re_bisect = z_n
         else:
-            if _REION_BISECT_UNROLL > 1:
-                final_state = jax.lax.scan(lambda st, _: (_bisect_step(st), None), init_state, None, length=60,
-                                           unroll=_REION_BISECT_UNROLL)[0]
-            else:
-                final_state = jax.lax.fori_loop(0, 60, lambda i, s: _bisect_step(s), init_state)
+            final_state = jax.lax.fori_loop(0, 60, lambda i, s: _bisect_step(s), init_state)
             z_re_bisect = 0.5 * (final_state[0] + final_state[1])
 
         # Newton correction for correct gradients via the implicit function theorem.
@@ -1690,7 +1701,7 @@ def compute_thermodynamics(bg, params, recomb_data=None, z_re_fixed=None,
     a_arr = 1.0 / (1 + z_arr)
     # Conformal time eta(a), increasing along the array. One cumulative piecewise Gauss-Legendre integral takes the
     # place of a 128-point quadrature at every grid point.
-    tau_arr = conformal_time_cumulative(a_arr, bg) if _TAU_CUMULATIVE else conformal_time(a_arr, bg)
+    tau_arr = conformal_time_cumulative(a_arr, bg)                   # conformal time by one cumulative integral
 
     # Opacity in c = 1 units: kappa_dot = d tau_optical / d eta = x_e n_H sigma_T / a^2 = x_e akthom / a^2
     akthom_xe = xe_final * bg['akthom']
@@ -1771,7 +1782,8 @@ def compute_thermodynamics(bg, params, recomb_data=None, z_re_fixed=None,
         return _baryon_sound_speed_sq(bg, Tmat_rec, a_arr, xe_arr)
 
     if lean:
-        assert not _SHARED_KNOT_SPLINES
+        if not (not _SHARED_KNOT_SPLINES):
+            raise AssertionError
         thermo['opacity_interp'] = CubicSpline(tau_arr, opacity)
     else:
         # JAX-native cubic spline interpolators for key quantities
@@ -1879,6 +1891,13 @@ def compute_thermodynamics(bg, params, recomb_data=None, z_re_fixed=None,
             z_re_fixed=z_re_fixed,
             input_tau_reion=input_tau_reion,
         )
+
+    # Status of the recombination solve (0.0 complete, 1.0 max_steps reached, 2.0 step size too small, 3.0 other
+    # failure), a float so that jax.jacfwd of the whole dict works. A concrete status other than 0 raises; under a jax
+    # transformation the NaN tables stand and this says why.
+    if raise_on_failure:
+        _raise_if_failed(_rec_status, tracing=_is_tracing)
+    thermo['solver_status'] = _worst_status(_rec_status)
 
     return thermo
 

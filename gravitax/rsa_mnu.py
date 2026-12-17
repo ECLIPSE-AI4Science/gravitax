@@ -54,15 +54,19 @@ def make_rsa_mnu(lane="cl", nqmax=4, lmaxnu=20, fluid="ncdmfa", reio_sign=R.RSA_
     key = (lane, int(nqmax), int(lmaxnu), str(fluid), float(reio_sign), None if lmaxnr is None else int(lmaxnr), bool(nr_fluid))
     if key in _CACHE:
         return _CACHE[key]
-    assert lane == "cl", "make_rsa_mnu applies to the C_l variant"
+    if not (lane == "cl"):
+        raise AssertionError("make_rsa_mnu applies to the C_l variant")
     lkw = {**({"lmaxnr": int(lmaxnr)} if lmaxnr is not None else {}), **({"nr_fluid": True} if nr_fluid else {})}
     f2 = KS.make_flat_mnu(lane, nqmax, lmaxnu, fluid, **lkw)
     hier, nvar2, rhs2, src2 = f2["hier"], int(f2["nvar"]), f2["rhs"], f2["sources"]
-    assert hier["nu_fluid"] and not hier.get("de_dynamical") and not hier.get("curved"), "This configuration is not available in this release."
+    if not (hier["nu_fluid"] and not hier.get("de_dynamical") and not hier.get("curved")):
+        raise NotImplementedError("This configuration is not available in this release.")
     ix_g, ix_pol, ix_r, ix_nu = R.IX_G, int(hier["ix_pol"]), int(hier["ix_r"]), int(hier["ix_nu"])
     n_g, n_pol, n_r, n_nu = ix_pol - ix_g, ix_r - ix_pol, ix_nu - ix_r, nvar2 - ix_nu
-    assert n_g >= 3 and n_r >= 3 and n_nu == 3, (n_g, n_pol, n_r, n_nu)
-    assert bool(hier.get("nr_fluid", False)) == bool(nr_fluid) and (not nr_fluid or n_r == 3), (hier.get("nr_fluid"), n_r)
+    if not (n_g >= 3 and n_r >= 3 and n_nu == 3):
+        raise AssertionError((n_g, n_pol, n_r, n_nu))
+    if not (bool(hier.get("nr_fluid", False)) == bool(nr_fluid) and (not nr_fluid or n_r == 3)):
+        raise AssertionError((hier.get("nr_fluid"), n_r))
     live = (0, 1, 2, 3, ix_nu, ix_nu + 1, ix_nu + 2)
     nqmax_h = int(hier["nqmax"])
     s = float(reio_sign)

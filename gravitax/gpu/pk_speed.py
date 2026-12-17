@@ -45,8 +45,10 @@ PRE_LOOPFREE = os.environ.get("PKO_PRE_LOOPFREE", "0") == "1"
 # host threads integrate; the rest of the card part then takes that background, and the recombination status is checked after the card work is
 # queued (not before). Same operations; a different jit boundary.
 PRE_OVERLAP = (os.environ.get("PKO_PRE_OVERLAP") or "0") == "1"
-assert (os.environ.get("PKO_PRE_OVERLAP") or "0") in ("0", "1"), os.environ.get("PKO_PRE_OVERLAP")
-assert os.environ.get("PKO_PRE_LOOPFREE", "0") in ("0", "1"), os.environ.get("PKO_PRE_LOOPFREE")
+if not ((os.environ.get("PKO_PRE_OVERLAP") or "0") in ("0", "1")):
+    raise AssertionError(os.environ.get("PKO_PRE_OVERLAP"))
+if not (os.environ.get("PKO_PRE_LOOPFREE", "0") in ("0", "1")):
+    raise AssertionError(os.environ.get("PKO_PRE_LOOPFREE"))
 if PRE_LOOPFREE:
     from gravitax import thermodynamics as _THL, spline as _SPL
     _THL._REION_LOOPFREE = True; _THL._INTERP_SEARCH = "scan_unrolled"; _SPL._SEARCH = "scan_unrolled"
@@ -131,7 +133,8 @@ def make_pre_rec(device=None, nodes_np=None, take=None, rtol=None, atol=None, he
     # rec_device='cpu' (opt-in; None = the default): with the pre on the card, ONLY the recombination kernel (and the
     # background + rec_params feeding it) runs on the host (gradsolve CPU build, GRADSOLVE_CPU_THREADS threads); rp and the saves go to the
     # card, where rec_post and pre_one_v run there.
-    assert rec_device in (None, "cpu"), rec_device
+    if not (rec_device in (None, "cpu")):
+        raise AssertionError(rec_device)
     host_rec = rec_device == "cpu"          # also on a CPU-only host (both parts on the CPU, split jit)
     kdev_rec = "cpu" if host_rec else device
     thr = dict(cpu_threads=True) if kdev_rec == "cpu" and os.environ.get("GRADSOLVE_CPU_THREADS") else {}
@@ -299,10 +302,12 @@ def hier_variant(lmaxg=12, lmaxpol=12, lmaxnr=50):
     this layout, take = for each variable of this layout its index in the 79-variable layout, or -1 for a variable the 79
     layout does not have (a multipole above 12 / 12 / 50), so that y0_variant = y0_full[..., take] (zero where take is -1) is the
     variant's own initial condition (initial_state_adiabatic sets only Theta_0, Theta_1, N_0..N_3, the rest zero). Sources, norm (y[0:4]) and tolerances are the default's."""
-    assert min(lmaxg, lmaxpol, lmaxnr) >= 3, (lmaxg, lmaxpol, lmaxnr)
+    if not (min(lmaxg, lmaxpol, lmaxnr) >= 3):
+        raise AssertionError((lmaxg, lmaxpol, lmaxnr))
     hier = P.make_hierarchy_config(lmaxnu=0, nqmax=0, lmaxg=lmaxg, lmaxpol=lmaxpol, lmaxnr=lmaxnr)
     nvar = int(hier["nvar"])
-    assert nvar == lmaxg + lmaxpol + lmaxnr + 5, (nvar, lmaxg, lmaxpol, lmaxnr)
+    if not (nvar == lmaxg + lmaxpol + lmaxnr + 5):
+        raise AssertionError((nvar, lmaxg, lmaxpol, lmaxnr))
     full = KS.HIER_PK
     def block(n, start, n_full):                        # indices of n consecutive variables, -1 above the full layout's block
         j = np.arange(n)
@@ -310,7 +315,8 @@ def hier_variant(lmaxg=12, lmaxpol=12, lmaxnr=50):
     take = np.concatenate([np.arange(4), block(lmaxg + 1, full["ix_g"], full["lmaxg"] + 1),
                            block(lmaxpol - 1, full["ix_pol"], full["lmaxpol"] - 1),
                            block(lmaxnr + 1, full["ix_r"], full["lmaxnr"] + 1)]).astype(np.int64)
-    assert take.size == nvar and take.max() < KS.NVAR_PK and np.all(np.diff(take[take >= 0]) > 0)
+    if not (take.size == nvar and take.max() < KS.NVAR_PK and np.all(np.diff(take[take >= 0]) > 0)):
+        raise AssertionError
 
     def rhs(t, y, p, tab):
         u = jnp.log(t)

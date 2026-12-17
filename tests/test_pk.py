@@ -42,7 +42,7 @@ def pk_result_lmax11(fiducial_params):
 def pk_result_fullpol(fiducial_params):
     """Compute P(k) at z=0 with the FULL polarisation hierarchy (drop_polarization=False).
 
-    The default is drop_polarization=True; this fixture is the
+    The default keeps polarisation; this fixture passes it explicitly and is the
     full-hierarchy reference for the accuracy-neutrality check. Same config as the
     `pk_result` fixture so the two are directly comparable.
     """
@@ -154,12 +154,12 @@ class TestDropPolarization:
         assert nop['nvar'] == exp == 56, f"nvar={nop['nvar']} != {exp}"
 
     def test_drop_polarization_is_the_compute_pk_default(self):
-        """compute_pk defaults to drop_polarization=True, but
-        make_hierarchy_config keeps has_pol=True by default — the C_ℓ path must
-        retain polarisation (it builds the EE/TE sources)."""
+        """compute_pk keeps polarisation by default (drop_polarization=False: dropping it
+        shifts the baryon acoustic oscillations by a few 0.1 per cent), and make_hierarchy_config keeps has_pol=True by
+        default: the C_ℓ path must retain polarisation (it builds the EE/TE sources)."""
         import inspect
         from gravitax.perturbations import make_hierarchy_config
-        assert inspect.signature(compute_pk).parameters['drop_polarization'].default is True
+        assert inspect.signature(compute_pk).parameters['drop_polarization'].default is False
         assert make_hierarchy_config(lmaxnu=0, nqmax=0)['has_pol'] is True
 
     def test_pk_fullpol_vs_default(self, pk_result, pk_result_fullpol):
@@ -197,3 +197,14 @@ class TestSigma8:
         print(f"\nsigma_8 = {sig8:.4f}")
         assert 0.70 < sig8 < 0.95, f"sigma_8 = {sig8:.4f} out of range"
 
+
+
+
+
+def test_lmax_pk_none_is_the_default(fiducial_params):
+    """compute_pk(lmax_pk=None) is the default truncation (50), not the hierarchy's module size."""
+    bg = compute_background(fiducial_params)
+    th = compute_thermodynamics(bg, fiducial_params)
+    a = compute_pk(bg, th, fiducial_params, z_arr=[0.0], kmax=0.3, nk=8, lmax_pk=None)
+    b = compute_pk(bg, th, fiducial_params, z_arr=[0.0], kmax=0.3, nk=8)
+    assert np.array_equal(np.asarray(a["P_k"]), np.asarray(b["P_k"]))

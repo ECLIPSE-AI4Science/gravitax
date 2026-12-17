@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -22,7 +23,8 @@ def _sha(p):
 
 def _env(files, extra=None):
     """The environment after sourcing the preset environment file and then the given preset files (bash), with JAX on the CPU."""
-    cmd = f"export PRESET_DIR={P1} HIGHL_DIR={HD}; source {P1}/preset.env; " + "".join(f"source {f}; " for f in files) + "env -0"
+    cmd = (f"export PRESET_DIR={shlex.quote(P1)} HIGHL_DIR={shlex.quote(HD)}; source {shlex.quote(P1 + '/preset.env')}; "
+           + "".join(f"source {shlex.quote(f)}; " for f in files) + "env -0")
     base = {k: v for k, v in os.environ.items() if not k.startswith(("E2E_", "PRESET_", "HIGHL_"))}
     out = subprocess.run(["bash", "-c", cmd], env=base, capture_output=True, check=True).stdout.decode()
     env = dict(kv.split("=", 1) for kv in out.split("\0") if "=" in kv)

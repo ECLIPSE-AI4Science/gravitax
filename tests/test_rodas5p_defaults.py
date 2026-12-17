@@ -2,7 +2,7 @@
 
 Every Rosenbrock solve runs gradsolve's Rodas5P. These tests pin the public consequences:
 the presets resolve to 'rodas5p', the error norms are the RMS of their definition,
-and the solver factory applies gradsolve's jac= / solve_w= hooks (fp32 LU,
+and the one-mode lanes apply gradsolve's jac= / solve_w= hooks (fp32 LU,
 coloured Jacobian, block solver) as the module flags say.
 """
 import warnings
@@ -72,22 +72,31 @@ def test_kweighted_norm_removed_with_reason():
         S._make_batch_err_norm('bogus', jnp.ones(3))
 
 
-def test_solver_factory_applies_the_hooks():
+def test_solver_hooks_follow_the_module_flags():
+    """The one-mode lanes take their hooks from _rodas5p_hooks: automatic differentiation and one LU per step by
+    default; the coloured Jacobian and the block solver under _RODAS5P_SPARSE_HOOKS; the float32 LU under
+    _RODAS5_USE_FP32_LU. The factory _rodas5p_solver serves the shared-step batch only."""
+    from gradsolve.solvers.rodas5p_step import lu_solve_w
+    from gravitax.rodas5p import solve_w_fp32
     from gravitax.perturbations import make_hierarchy_config
     hier = make_hierarchy_config(lmaxnu=0, nqmax=0, lmaxg=8, lmaxpol=8, lmaxnr=8)
+    f = lambda t, y, p: -y      # noqa: E731
     prev = (S._RODAS5_USE_FP32_LU, S._RODAS5P_SPARSE_HOOKS)
     try:
         S._RODAS5_USE_FP32_LU, S._RODAS5P_SPARSE_HOOKS = False, False
-        a = S._rodas5p_solver(hier, use_sparse=True)
-        assert a.jac_seed is None and a.block_config is None and not a.lu_fp32
+        jac, solve_w = S._rodas5p_hooks(f, hier, True)
+        assert jac is None and solve_w is lu_solve_w
         S._RODAS5P_SPARSE_HOOKS = True
-        b = S._rodas5p_solver(hier, use_sparse=True)
-        assert b.jac_seed is not None and b.block_config is not None and not b.lu_fp32
-        assert S._rodas5p_solver(hier, use_sparse=False).jac_seed is None
+        jac, solve_w = S._rodas5p_hooks(f, hier, True)
+        assert jac is not None and solve_w is not lu_solve_w and solve_w is not solve_w_fp32
+        jac, solve_w = S._rodas5p_hooks(f, hier, False)
+        assert jac is None and solve_w is lu_solve_w
         S._RODAS5_USE_FP32_LU = True
-        c = S._rodas5p_solver(hier, use_sparse=True)
-        assert c.lu_fp32 and c.jac_seed is not None and c.block_config is None
+        jac, solve_w = S._rodas5p_hooks(f, hier, True)
+        assert jac is not None and solve_w is solve_w_fp32
         assert S._rodas5p_solver(batched=True).lu_fp32
+        with pytest.raises(ValueError):
+            S._rodas5p_solver(hier, use_sparse=True)
     finally:
         S._RODAS5_USE_FP32_LU, S._RODAS5P_SPARSE_HOOKS = prev
 

@@ -18,11 +18,14 @@ def config(env=None):
     lay = env.get("GX_GRAD_KERNEL_LAYOUT") or ""
     if not lay:
         return None
-    assert lay == "warp", f"GX_GRAD_KERNEL_LAYOUT must be 'warp' (or unset), got {lay!r}"
+    if not (lay == "warp"):
+        raise AssertionError(f"GX_GRAD_KERNEL_LAYOUT must be 'warp' (or unset), got {lay!r}")
     wf = env.get("GX_GRAD_KERNEL_WARP_FIELD") or "matvec"
-    assert wf in ("matvec", "code"), wf
+    if not (wf in ("matvec", "code")):
+        raise AssertionError(wf)
     bmax, block = int(env.get("GX_GRAD_KERNEL_BMAX") or 1), int(env.get("GX_GRAD_KERNEL_BLOCK") or 32)
-    assert bmax >= 1 and block >= 1, (bmax, block)
+    if not (bmax >= 1 and block >= 1):
+        raise AssertionError((bmax, block))
     return dict(layout=lay, warp_field=wf, bmax=bmax, block=block)
 
 
@@ -32,13 +35,32 @@ def per_thread_kw(build_kw, env=None):
     steps are the primal's either way). Never passed to the warp build (build_warp is given the unmodified build_kw)."""
     env = os.environ if env is None else env
     sp = env.get("GX_GRAD_SHARED_PRIMAL") or ""
-    assert sp in ("", "0", "1"), f"GX_GRAD_SHARED_PRIMAL must be 1 (or unset), got {sp!r}"
+    if not (sp in ("", "0", "1")):
+        raise AssertionError(f"GX_GRAD_SHARED_PRIMAL must be 1 (or unset), got {sp!r}")
     return build_kw if sp != "1" else dict(build_kw, shared_primal=True)
 
 
-def build_warp(C, rhs, nv, n_par, tab_len, build_kw, cfg):
-    """The warp twin of the tangent build: C.build(rhs, nv, n_par, tab_len, **build_kw, layout='warp', warp_field=...)."""
-    return C.build(rhs, nv, n_par, tab_len, **build_kw, layout=cfg["layout"], warp_field=cfg["warp_field"])
+def build_warp(C, rhs, nv, n_par, tab_len, build_kw, cfg, tan_kw=None):
+    """The warp twin of the tangent build: C.build(rhs, nv, n_par, tab_len, **build_kw, layout='warp', warp_field=...). tan_kw (the
+    per-thread build's kernel_kw): its tan_check is passed to the warp twin too, when the engine's warp build accepts it (gradsolve
+    0.6.1 and later); an engine that refuses tan_check on warp builds (0.6.0: ValueError naming tan_check) gets the build without it.
+    tan_check only changes which tangent stage solves are tested, not the values."""
+    return with_tan_check(lambda kw: C.build(rhs, nv, n_par, tab_len, **kw, layout=cfg["layout"], warp_field=cfg["warp_field"]),
+                          build_kw, tan_kw)
+
+
+def with_tan_check(build, build_kw, tan_kw):
+    """build(kwargs) with the per-thread build's tan_check (tan_kw = kernel_kw()) added to build_kw; when the engine refuses tan_check
+    for that build (gradsolve 0.6.0 on the warp layout: a ValueError naming tan_check), build(build_kw) as before. No tan_check in
+    tan_kw: build(build_kw). Used by the warp twin (build_warp) and the streaming warp pair (gpu_api_grad, GX_GRAD_STREAM). tan_check
+    only changes which tangent stage solves are tested, not the values."""
+    if tan_kw and "tan_check" in tan_kw:
+        try:
+            return build(dict(build_kw, tan_check=tan_kw["tan_check"]))
+        except ValueError as e:
+            if "tan_check" not in str(e):
+                raise
+    return build(build_kw)
 
 
 def choose(h_default, h_warp, cfg, B, default_block=128):
@@ -63,15 +85,18 @@ _CHECKS = ("off", "last")
 
 
 def kernel_kw(env=None):
-    """Extra kwargs of the per-thread / shared-primal tangent C_l builds (never the warp twin): {} when unset."""
+    """Extra kwargs of the per-thread / shared-primal tangent C_l builds ({} when unset). The warp twin takes their tan_check only
+    (build_warp's tan_kw)."""
     env = os.environ if env is None else env
     out = {}
     chk = env.get("GX_GRAD_TAN_CHECK") or ""
-    assert chk in ("",) + _CHECKS, f"GX_GRAD_TAN_CHECK must be off or last (or unset), got {chk!r}"
+    if not (chk in ("",) + _CHECKS):
+        raise AssertionError(f"GX_GRAD_TAN_CHECK must be off or last (or unset), got {chk!r}")
     if chk:
         out["tan_check"] = chk
     fu = env.get("GX_GRAD_TAN_FUSE") or ""
-    assert fu in ("", "0", "1"), f"GX_GRAD_TAN_FUSE must be 1 (or unset), got {fu!r}"
+    if not (fu in ("", "0", "1")):
+        raise AssertionError(f"GX_GRAD_TAN_FUSE must be 1 (or unset), got {fu!r}")
     if fu == "1":
         out["fuse_start"] = True
     if tan_late_on(env):
@@ -95,8 +120,10 @@ OMEGA_R_TAU = 4.18e-5
 def tan_late_on(env=None):
     env = os.environ if env is None else env
     v = env.get("GX_GRAD_TAN_LATE") or ""
-    assert v in ("", "0", "1"), f"GX_GRAD_TAN_LATE must be 1 (or unset), got {v!r}"
-    assert v == "1" or not (env.get("GX_GRAD_TAN_START") or ""), "GX_GRAD_TAN_START needs GX_GRAD_TAN_LATE=1"
+    if not (v in ("", "0", "1")):
+        raise AssertionError(f"GX_GRAD_TAN_LATE must be 1 (or unset), got {v!r}")
+    if not (v == "1" or not (env.get("GX_GRAD_TAN_START") or "")):
+        raise AssertionError("GX_GRAD_TAN_START needs GX_GRAD_TAN_LATE=1")
     return v == "1"
 
 
@@ -108,10 +135,13 @@ def tan_start_spec(env=None):
     for part in (p.strip() for p in spec.split(",") if p.strip()):
         d, _, a = part.partition(":")
         d = d.strip()
-        assert d in TAN_LATE_DIRS, f"GX_GRAD_TAN_START: unknown direction {d!r} (one of {TAN_LATE_DIRS})"
+        if not (d in TAN_LATE_DIRS):
+            raise AssertionError(f"GX_GRAD_TAN_START: unknown direction {d!r} (one of {TAN_LATE_DIRS})")
         a = float(a)
-        assert 0.0 < a < 1.0, f"GX_GRAD_TAN_START: a must be in (0, 1), got {a!r} for {d}"
-        assert d not in out, f"GX_GRAD_TAN_START names {d} twice"
+        if not (0.0 < a < 1.0):
+            raise AssertionError(f"GX_GRAD_TAN_START: a must be in (0, 1), got {a!r} for {d}")
+        if not (d not in out):
+            raise AssertionError(f"GX_GRAD_TAN_START names {d} twice")
         out[d] = a
     return out
 
@@ -145,7 +175,8 @@ def pt_block(B, env=None, default=128):
     if not spec:
         return default
     rules = sorted((int(a), int(b)) for a, b in (r.split(":") for r in spec.split(",") if r))
-    assert all(b >= 1 for _, b in rules), spec
+    if not (all(b >= 1 for _, b in rules)):
+        raise AssertionError(spec)
     for bmax, blk in rules:
         if B <= bmax:
             return blk
@@ -158,8 +189,10 @@ def sp_bmin(env=None):
     v = env.get("GX_GRAD_SHARED_PRIMAL_BMIN") or ""
     if not v:
         return None
-    assert (env.get("GX_GRAD_SHARED_PRIMAL") or "") in ("", "0"), "GX_GRAD_SHARED_PRIMAL_BMIN and GX_GRAD_SHARED_PRIMAL=1 exclude each other"
-    assert int(v) >= 1, v
+    if not ((env.get("GX_GRAD_SHARED_PRIMAL") or "") in ("", "0")):
+        raise AssertionError("GX_GRAD_SHARED_PRIMAL_BMIN and GX_GRAD_SHARED_PRIMAL=1 exclude each other")
+    if not (int(v) >= 1):
+        raise AssertionError(v)
     return int(v)
 
 
@@ -181,7 +214,8 @@ def launch_order(B, nk, env=None, k_nodes=None):
     kind = env.get("GX_GRAD_KERNEL_ORDER") or ""
     if not kind:
         return None
-    assert kind in ("kdesc", "lpt"), f"GX_GRAD_KERNEL_ORDER must be kdesc or lpt (or unset), got {kind!r}"
+    if not (kind in ("kdesc", "lpt")):
+        raise AssertionError(f"GX_GRAD_KERNEL_ORDER must be kdesc or lpt (or unset), got {kind!r}")
     key = (kind, int(B), int(nk), env.get("GX_GRAD_KERNEL_COST") or "")
     if key not in _ORDERS:
         _ORDERS[key] = _launch_order(kind, B, nk, env, k_nodes)
@@ -194,12 +228,103 @@ def _launch_order(kind, B, nk, env, k_nodes):
     k = np.tile(np.arange(nk), B)
     if kind == "kdesc":
         return np.lexsort((b, -k)).astype(np.int32)
+    cost = _cost(env, nk, k_nodes, "GX_GRAD_KERNEL_ORDER=lpt")
+    return np.lexsort((b, k, -cost[k])).astype(np.int32)
+
+
+def _cost(env, nk, k_nodes, who):
+    """Per-mode attempts (n_acc + n_rej) of GX_GRAD_KERNEL_COST, length nk; checked against the route's k nodes when the file has "k"."""
+    import numpy as np
     path = env.get("GX_GRAD_KERNEL_COST") or ""
-    assert path, "GX_GRAD_KERNEL_ORDER=lpt needs GX_GRAD_KERNEL_COST (npz with n_acc and n_rej per mode)"
+    if not (path):
+        raise AssertionError(f"{who} needs GX_GRAD_KERNEL_COST (npz with n_acc and n_rej per mode)")
     z = np.load(path)
     cost = (np.asarray(z["n_acc"]) + np.asarray(z["n_rej"])).astype(np.float64)
-    assert cost.shape == (nk,), (cost.shape, nk)
+    if not (cost.shape == (nk,)):
+        raise AssertionError((cost.shape, nk))
     if k_nodes is not None and "k" in z.files:
         kn = np.asarray(k_nodes() if callable(k_nodes) else k_nodes, dtype=np.float64).reshape(-1)
-        assert np.allclose(kn, np.asarray(z["k"], np.float64), rtol=1e-10, atol=0.0), "cost file modes differ from the route's k nodes"
-    return np.lexsort((b, k, -cost[k])).astype(np.int32)
+        if not (np.allclose(kn, np.asarray(z["k"], np.float64), rtol=1e-10, atol=0.0)):
+            raise AssertionError("cost file modes differ from the route's k nodes")
+    return cost
+
+
+# ---- Hybrid layout at small batches (opt-in; unset = nothing here runs, bitwise) ----
+# Needs gradsolve.cuda.tan_hybrid; CUDA kernel device only.
+#   GX_GRAD_KERNEL_HYBRID       M >= 1: at batches B <= GX_GRAD_KERNEL_HYBRID_BMAX, every cosmology's copy of the M modes with the
+#                               most attempts in GX_GRAD_KERNEL_COST runs on the warp layout (one warp per trajectory: the primal
+#                               once and every direction, the stage algebra over the lanes) and the other modes on the per-thread
+#                               build, in ONE launch (gradsolve.cuda.tan_hybrid: nW = B x M warp blocks first, then the per-thread
+#                               (mode, direction) items; block 32). The per-thread modes in LPT order by the same cost file. Each
+#                               trajectory runs its own build's code; outputs come back in the caller's order.
+#   GX_GRAD_KERNEL_HYBRID_BMAX  default 16
+#   The warp role's field: GX_GRAD_KERNEL_WARP_FIELD (matvec by default), as the warp layout. The per-thread role is H_CL (with
+#   the tan-kern build options); the warp role is built from the unmodified build kwargs, as build_warp. Needs the per-thread
+#   mapping (not GX_GRAD_SHARED_PRIMAL=1); GX_GRAD_SHARED_PRIMAL_BMIN, if set, must exceed the hybrid's BMAX.
+_NW_SHIFT = 20      # gradsolve.cuda.tan_hybrid.NW_SHIFT: the run() block attribute is 32 + (nW << 20)
+
+
+def hybrid_config(env=None):
+    """None when GX_GRAD_KERNEL_HYBRID is unset; else dict(m, bmax, warp_field)."""
+    env = os.environ if env is None else env
+    v = env.get("GX_GRAD_KERNEL_HYBRID") or ""
+    if not v:
+        return None
+    m = int(v)
+    if not (m >= 1):
+        raise AssertionError(f"GX_GRAD_KERNEL_HYBRID must be a number of modes >= 1 (or unset), got {v!r}")
+    if not (env.get("GX_GRAD_KERNEL_COST")):
+        raise AssertionError("GX_GRAD_KERNEL_HYBRID needs GX_GRAD_KERNEL_COST (npz with n_acc and n_rej per mode)")
+    if not ((env.get("GX_GRAD_SHARED_PRIMAL") or "") in ("", "0")):
+        raise AssertionError("GX_GRAD_KERNEL_HYBRID needs the per-thread build (not GX_GRAD_SHARED_PRIMAL=1)")
+    bmax = int(env.get("GX_GRAD_KERNEL_HYBRID_BMAX") or 16)
+    if not (bmax >= 1):
+        raise AssertionError(bmax)
+    spb = sp_bmin(env)
+    if not (spb is None or spb > bmax):
+        raise AssertionError(f"GX_GRAD_SHARED_PRIMAL_BMIN ({spb}) must exceed GX_GRAD_KERNEL_HYBRID_BMAX ({bmax})")
+    wf = env.get("GX_GRAD_KERNEL_WARP_FIELD") or "matvec"
+    if not (wf in ("matvec", "code")):
+        raise AssertionError(wf)
+    return dict(m=m, bmax=bmax, warp_field=wf)
+
+
+def build_hybrid(C, rhs, nv, n_par, tab_len, build_kw, h_pt, cfg):
+    """(hybrid handle, its warp-role build): the warp twin C.build(..., **build_kw, layout='warp', warp_field=...) composed with the
+    per-thread handle h_pt by gradsolve.cuda.tan_hybrid.build_hybrid (CUDA)."""
+    from gradsolve.cuda import tan_hybrid as TH
+    if not (TH.NW_SHIFT == _NW_SHIFT):
+        raise AssertionError((TH.NW_SHIFT, _NW_SHIFT))
+    h_w = C.build(rhs, nv, n_par, tab_len, **build_kw, layout="warp", warp_field=cfg["warp_field"])
+    return TH.build_hybrid(h_pt, h_w), h_w
+
+
+_HYB = {}
+
+
+def hybrid_launch(B, nk, cfg, env=None, k_nodes=None):
+    """None (no hybrid at this B) or (order, block, nW): the int32 permutation of range(B * nk) for prepare_device(order=...)
+    (trajectory j = b * nk + k as in the route's C_l kernel; the M slowest modes' trajectories first, mode by mode, then the others
+    in LPT order), the run() block attribute and nW = B x M. Cached per (B, nk, M, cost file)."""
+    import numpy as np
+    if cfg is None or B > cfg["bmax"]:
+        return None
+    env = os.environ if env is None else env
+    key = (int(B), int(nk), cfg["m"], env.get("GX_GRAD_KERNEL_COST") or "")
+    if key not in _HYB:
+        cost = _cost(env, nk, k_nodes, "GX_GRAD_KERNEL_HYBRID")
+        m = cfg["m"]
+        if not (m < nk):
+            raise AssertionError((m, nk))
+        b = np.repeat(np.arange(B), nk)
+        k = np.tile(np.arange(nk), B)
+        slow = np.argsort(-cost, kind="stable")[:m]
+        w = np.asarray([bb * nk + int(kk) for kk in slow for bb in range(B)], dtype=np.int64)
+        lpt = np.lexsort((b, k, -cost[k]))
+        rest = lpt[~np.isin(lpt, w)]
+        perm = np.concatenate([w, rest]).astype(np.int32)
+        if not (perm.size == B * nk and np.unique(perm).size == perm.size):
+            raise AssertionError
+        nw = int(B * m)
+        _HYB[key] = (perm, 32 + (nw << _NW_SHIFT), nw)
+    return _HYB[key]

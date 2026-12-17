@@ -125,7 +125,7 @@ class BoltzmannParams:
 
         # Parallelism
         self.n_devices = None  # None = auto-detect
-        self.chunk_size = 64   # k-modes per chunk for 'chunked' parallel_mode
+        self.chunk_size = None   # k-modes per chunk for 'chunked' parallel_mode (None: the solver's default)
 
 
     def set_cosmology(self, H0=None, ombh2=None, omch2=None, omk=0,
@@ -417,8 +417,7 @@ def get_results(pars):
                              N_tau=pars.N_tau,
                              rtol=pars.rtol, atol=pars.atol,
                              n_devices=pars.n_devices,
-                             chunk_size=pars.chunk_size,
-                             bessel_dx=0.1)   # spacing in x of the tabulated spherical Bessel functions
+                             chunk_size=pars.chunk_size)
 
     # Compute lensed spectra if requested. Thread the unlensed BB (tensor BB;
     # zero for scalars) into the spin-2 <EE+-BB> lensing so the lensed total BB =
@@ -459,7 +458,7 @@ def set_params(H0=67.36, ombh2=0.02237, omch2=0.1200,
                omk=0.0, neutrino_hierarchy='degenerate',
                num_massive_neutrinos=1,
                lens_potential_accuracy=0,
-               rtol=1e-6, atol=1e-10, n_devices=None, chunk_size=64,
+               rtol=1e-6, atol=1e-10, n_devices=None, chunk_size=None,
                r=0.0, nt=None, pivot_tensor=0.05,
                w=-1.0, wa=0.0, cs2_fld=1.0, dark_energy_model='fluid',
                deltazrei=0.5, helium_redshift=3.5, helium_delta_redshift=0.4,

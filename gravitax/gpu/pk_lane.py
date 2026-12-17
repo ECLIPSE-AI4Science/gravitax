@@ -122,7 +122,8 @@ def make_post_pk(k_nodes, z_save, z_rows=(0.0, 1.0), k_out=None, spec=None):
     k_out = np.geomspace(1e-4, 100.0, 400) if k_out is None else np.asarray(k_out, dtype=np.float64)
     zs = np.asarray(z_save, dtype=np.float64)
     rows = np.array([int(np.argmin(np.abs(zs - z))) for z in z_rows])
-    assert np.allclose(zs[rows], z_rows, atol=1e-12), (zs[rows], z_rows)
+    if not (np.allclose(zs[rows], z_rows, atol=1e-12)):
+        raise AssertionError((zs[rows], z_rows))
     lnk_out, lnk_n = jnp.log(jnp.asarray(k_out)), jnp.log(jnp.asarray(k_nodes))
     ko, kn = jnp.asarray(k_out), jnp.asarray(k_nodes)
 

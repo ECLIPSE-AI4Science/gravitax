@@ -57,8 +57,6 @@ def builds(monkeypatch):
 
 @pytest.mark.skipif(not HAS_FUSE, reason="requires a gradsolve with fuse_start")
 def test_e2e_recombination_build(monkeypatch, builds):
-    if E.MNU > 0:
-        pytest.skip("not applicable")
     got = {}
     for name, kw in (("unset", {}), ("unset_again", {}), ("fuse", {"fuse_start": True})):
         monkeypatch.setattr(E, "REC_FUSE_KW", kw)

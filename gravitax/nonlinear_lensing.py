@@ -114,17 +114,21 @@ def table_z_nodes(z_max=Z_MAX_DEFAULT, dz=DZ, grid="uniform", dz_hi=None, z_join
     of 0.05, then the multiples of dz above 3.6 up to z_max (3.75 .. 10; 99 at the defaults).
     dz_hi (opt-in, None = off): above z_join (default 10) the nodes are z_join + dz_hi, .., z_max (the nodes up to
     z_join as without it), for a table that reaches past z = 10 (E2E_PP_NONLIN_DZHI)."""
-    assert grid in Z_GRIDS, grid
+    if not (grid in Z_GRIDS):
+        raise AssertionError(grid)
     if dz_hi is not None and z_max > z_join:
         lo = table_z_nodes(z_join, dz, grid)
         m = int(round((z_max - z_join) / dz_hi))
-        assert m >= 1 and abs(z_join + m * dz_hi - z_max) < 1e-9, (z_max, z_join, dz_hi)
+        if not (m >= 1 and abs(z_join + m * dz_hi - z_max) < 1e-9):
+            raise AssertionError((z_max, z_join, dz_hi))
         return np.concatenate([lo, z_join + dz_hi * np.arange(1, m + 1)])
     n = int(round(z_max / dz))
-    assert abs(n * dz - z_max) < 1e-12, (z_max, dz)
+    if not (abs(n * dz - z_max) < 1e-12):
+        raise AssertionError((z_max, dz))
     if grid == "uniform":
         return np.linspace(0.0, z_max, n + 1)
-    assert z_max >= Z_FINE_TOP + dz, z_max
+    if not (z_max >= Z_FINE_TOP + dz):
+        raise AssertionError(z_max)
     lo = np.linspace(0.0, Z_FINE_TOP, int(round(Z_FINE_TOP / DZ_FINE)) + 1)
     j0 = int(np.floor(Z_FINE_TOP / dz + 1e-9)) + 1                 # first multiple of dz above 3.6 (3.75)
     return np.concatenate([lo, dz * np.arange(j0, n + 1)])
@@ -142,7 +146,8 @@ def taper(z, z_max=Z_MAX_DEFAULT, width=1.0):
     if width == 1.0:
         x = np.clip(np.asarray(z, dtype=np.float64) - (z_max - 1.0), 0.0, 1.0)
     else:
-        assert 0.0 < width <= z_max, width
+        if not (0.0 < width <= z_max):
+            raise AssertionError(width)
         x = np.clip((np.asarray(z, dtype=np.float64) - (z_max - width)) / width, 0.0, 1.0)
     return 1.0 - x ** 3 * (10.0 - 15.0 * x + 6.0 * x ** 2)
 
@@ -168,9 +173,11 @@ def plin_operator(k_nodes, spec, k_grid):
     P(k) nodes (k_nodes = assembly._cheb_panel_nodes(spec)) to k_grid."""
     from gravitax.assembly import _panel_barycentric_interp1d, _cheb_panel_nodes
     kn = np.asarray(k_nodes, dtype=np.float64)
-    assert np.allclose(kn, _cheb_panel_nodes(spec), rtol=1e-13, atol=0), "k_nodes are not the nodes of spec"
+    if not (np.allclose(kn, _cheb_panel_nodes(spec), rtol=1e-13, atol=0)):
+        raise AssertionError("k_nodes are not the nodes of spec")
     kg = np.asarray(k_grid, dtype=np.float64)
-    assert kg[0] >= kn[0] * (1 - 1e-12) and kg[-1] <= kn[-1] * (1 + 1e-12), "the HMcode grid leaves the node range"
+    if not (kg[0] >= kn[0] * (1 - 1e-12) and kg[-1] <= kn[-1] * (1 + 1e-12)):
+        raise AssertionError("the HMcode grid leaves the node range")
     M = _panel_barycentric_interp1d(jnp.log(jnp.asarray(kg)), jnp.log(jnp.asarray(kn)), jnp.eye(kn.size), spec=spec)
     return np.asarray(M)
 

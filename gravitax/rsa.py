@@ -110,7 +110,8 @@ def make_rsa(lmaxnr=K.LMAX, lmaxg=K.LMAX, reio_sign=RSA_REIO_SIGN):
     hier, nvar, rhs_bare, src_bare, _ = K.make_flat_cl(lmaxnr, lmaxg)
     ix_pol, ix_r, ix_nu = int(hier['ix_pol']), int(hier['ix_r']), int(hier['ix_nu'])
     n_g, n_pol, n_r = ix_pol - IX_G, ix_r - ix_pol, nvar - ix_r      # Theta_0..lmaxg, E_2..lmaxpol, N_0..lmaxnr
-    assert 4 + n_g + n_pol + n_r == nvar and n_g >= 3 and n_r >= 3, (n_g, n_pol, n_r, nvar)
+    if not (4 + n_g + n_pol + n_r == nvar and n_g >= 3 and n_r >= 3):
+        raise AssertionError((n_g, n_pol, n_r, nvar))
     s = float(reio_sign)
 
     def _assemble(y4, clxg, qg, clxr, qr):

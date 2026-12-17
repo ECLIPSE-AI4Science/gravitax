@@ -1,7 +1,7 @@
 """ODE solvers and single-k evolution for the Boltzmann hierarchy.
 
 The stiff solver of every Rosenbrock lane is Rodas5P (Steinebach 2023): gradsolve's step (MIT, vendored in
-``gravitax/_gradsolve_rodas5p_step.py``) inside the adaptive step loop, through the solver classes of
+``gradsolve.solvers.rodas5p_step``) inside the adaptive step loop, through the solver classes of
 ``gravitax/rodas5p.py``. ``solver='rodas5'`` is accepted as ``'rodas5p'`` (``resolve_solver_alias``).
 """
 
@@ -11,12 +11,16 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 import diffrax
+from gravitax.solver_status import diffeqsolve as _diffeqsolve
+import equinox as eqx
 import lineax
 from gravitax.perturbations import (NVAR, IX_ETAK, IX_CLXC, IX_CLXB, IX_VB,
     IX_G, IX_POL, IX_R, IX_NU, LMAXG, LMAXPOL, LMAXNR, LMAXNU, NQMAX,
     initial_state_adiabatic, _mode_equations, _boltzmann_rhs_concat,
     _metric_and_fluid_terms, make_hierarchy_config)
 from gravitax.spline import CubicSpline
+from gravitax.solver_status import (_STATUS_MESSAGES, _check_status, _diffrax_status, _mask_failed, _solve_lane,  # noqa: F401
+                                    _with_status)
 
 
 # --- Rodas5P lanes: dispatch flags and the solver alias ---
@@ -54,42 +58,15 @@ _RODAS5P_SPARSE_HOOKS = True
 
 
 def _rodas5p_solver(hier=None, use_sparse=False, batched=False):
-    """The Rosenbrock solver of a lane: Rodas5P (or Rodas5PHermite per _RODAS5P_DENSE) for one mode, Rodas5PBatched
-    for a shared-step batch, with gradsolve's hooks as the module flags say: lu_fp32 under _RODAS5_USE_FP32_LU; the
-    coloured Jacobian and (fp64 only) the block solver when use_sparse and _RODAS5P_SPARSE_HOOKS (one-mode lanes)."""
+    """The Rosenbrock solver of a shared-step batch lane: Rodas5PBatched, with lu_fp32 under _RODAS5_USE_FP32_LU. The one-mode
+    lanes run gradsolve's Rodas5P through _rodas5p_ys instead."""
     from gravitax.rodas5p import Rodas5PBatched
-    cls = Rodas5PBatched if batched else _rodas5p_solver_class()
+    if not batched:
+        raise ValueError("This configuration is not available in this release.")
     kw = {}
     if _RODAS5_USE_FP32_LU:
         kw['lu_fp32'] = True
-    hooks = {True: ('jac', 'block'), 'jac': ('jac',), 'block': ('block',)}.get(_RODAS5P_SPARSE_HOOKS, ())
-    if _RODAS5P_SPARSE_HOOKS not in (False, None, True, 'jac', 'block'):
-        raise ValueError(f"_RODAS5P_SPARSE_HOOKS must be False, True, 'jac' or 'block', got {_RODAS5P_SPARSE_HOOKS!r}")
-    if use_sparse and hooks and not batched and hier is not None:
-        if 'jac' in hooks:
-            from gravitax.sparse_jac import get_sparse_jacobian_config
-            seed, colors, mask = get_sparse_jacobian_config(hier)
-            kw.update(jac_seed=seed, jac_colors=colors, jac_mask=mask)
-        if 'block' in hooks and not _RODAS5_USE_FP32_LU:
-            from gravitax.block_solver import get_block_config
-            kw['block_config'] = get_block_config(hier)
-    return cls(**kw)
-
-
-# solver='rodas5p': which interpolant serves the save times. 'rodas5p' (default) = Rodas5P's own order-4
-# continuous extension; 'hermite' = the cubic Hermite interpolant on (y0, y1, dt f0, dt f1) (same
-# steps). Read at trace time, like _RODAS5_USE_FP32_LU.
-_RODAS5P_DENSE: str = 'rodas5p'
-
-
-def _rodas5p_solver_class():
-    """Rodas5P or Rodas5PHermite per _RODAS5P_DENSE (scalar, one-mode solve)."""
-    from gravitax.rodas5p import Rodas5P, Rodas5PHermite
-    if _RODAS5P_DENSE == 'rodas5p':
-        return Rodas5P
-    if _RODAS5P_DENSE == 'hermite':
-        return Rodas5PHermite
-    raise ValueError(f"_RODAS5P_DENSE must be 'rodas5p' or 'hermite', got {_RODAS5P_DENSE!r}")
+    return Rodas5PBatched(**kw)
 
 
 def _rosenbrock_controller(rtol, atol, norm):
@@ -134,6 +111,65 @@ def _rms_norm(idx=_FLUID_IDX):
 _filtered_norm = _rms_norm(_FLUID_IDX)
 
 
+def _rodas5p_hooks(f, hier, use_sparse):
+    """(jac, solve_w) for gradsolve's Rodas5P step on one mode, ``f(t, y, p)`` the one-mode right-hand side: the
+    coloured sparse Jacobian and (float64 only) the block solver when use_sparse and _RODAS5P_SPARSE_HOOKS, the
+    float32 LU under _RODAS5_USE_FP32_LU, otherwise automatic differentiation and one LU factorisation per step."""
+    from gradsolve.solvers.rodas5p_step import lu_solve_w
+    from gravitax.rodas5p import coloured_jacobian, solve_w_block, solve_w_fp32
+    if _RODAS5P_SPARSE_HOOKS not in (False, None, True, 'jac', 'block'):
+        raise ValueError(f"_RODAS5P_SPARSE_HOOKS must be False, True, 'jac' or 'block', got {_RODAS5P_SPARSE_HOOKS!r}")
+    hooks = {True: ('jac', 'block'), 'jac': ('jac',), 'block': ('block',)}.get(_RODAS5P_SPARSE_HOOKS, ())
+    jac, solve_w = None, lu_solve_w
+    # The coloured Jacobian and the block solver are built for the hierarchy without the dark-energy fluid variables;
+    # with them (w0 / wa), automatic differentiation and one LU factorisation per step.
+    if use_sparse and hooks and hier is not None and hier.get('ix_fld') is None:
+        if 'jac' in hooks:
+            from gravitax.sparse_jac import get_sparse_jacobian_config
+            seed, colors, mask = get_sparse_jacobian_config(hier)
+            jac = lambda t, y, p: coloured_jacobian(lambda yy: f(t, yy, p), y, seed, colors, mask)  # noqa: E731
+        if 'block' in hooks and not _RODAS5_USE_FP32_LU:
+            from gravitax.block_solver import get_block_config
+            solve_w = solve_w_block(get_block_config(hier))
+    if _RODAS5_USE_FP32_LU:
+        solve_w = solve_w_fp32
+    return jac, solve_w
+
+
+def _rodas5p_norm_idx(hier):
+    """State indices in the error norm of the C_l Rodas5P lane: the fluid variables (eta k, delta_c, delta_b, v_b,
+    Theta_0, Theta_1), the photon quadrupole, the first polarisation multipole and the massless-neutrino density,
+    velocity and quadrupole. The quadrupoles set the anisotropic stress, hence the difference of the two potentials,
+    which the fluid variables alone leave uncontrolled."""
+    idx = list(_FLUID_IDX) + [hier['ix_g'] + 2]
+    if hier.get('has_pol', True):
+        idx.append(hier['ix_pol'])
+    idx += [hier['ix_r'], hier['ix_r'] + 1, hier['ix_r'] + 2]
+    return tuple(sorted({int(i) for i in idx}))
+
+
+# Gains of the step-size controller of the one-mode Rosenbrock lanes (gradsolve's convention: an accepted step
+# multiplies the step size by 0.9 err**-beta1 err_prev**beta2, clipped to [0.2, 5]).
+_RODAS5P_BETA1, _RODAS5P_BETA2 = 0.2, 0.0
+
+
+def _rodas5p_ys(rhs, tau_start, ts, y0, rtol, atol, max_steps, *, hier=None, use_sparse=False,
+                norm_idx=_FLUID_IDX, dt0=None):
+    """One mode from tau_start to ts[-1] with gradsolve's adaptive Rodas5P; the state at each time of ts,
+    shape (len(ts), nvar). ``rhs(t, y, args)`` is the one-mode right-hand side; rtol and atol may be traced (per-k
+    tolerances). Returns (ys, status): status 0 when the mode reached ts[-1], 1 when it used max_steps, 2 when the step size
+    became too small; ys is NaN where status != 0. No host callback is compiled."""
+    from gradsolve.solvers.rodas5p_saveat import rodas5p_solve_saveat
+    f = lambda t, y, p: rhs(t, y, p)  # noqa: E731
+    jac, solve_w = _rodas5p_hooks(f, hier, use_sparse)
+    if dt0 is None:
+        dt0 = _rosenbrock_dt0(tau_start, ts[-1])
+    r = rodas5p_solve_saveat(f, tau_start, y0, ts, None, rtol=rtol, atol=atol, norm_idx=norm_idx, dt0=dt0,
+                             max_steps=max_steps, beta1=_RODAS5P_BETA1, beta2=_RODAS5P_BETA2,
+                             jac=jac, solve_w=solve_w)
+    return _mask_failed(r.ys, r.status), r.status
+
+
 def _batch_rms_norm(e):
     """Controller norm for a batch of modes sharing one step, state (B, nvar): the largest over the modes of each
     mode's RMS over the fluid variables, so that the shared step meets the tolerance in every mode."""
@@ -175,7 +211,7 @@ def _evolve_batch_k(k_batch, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
                      rtol=1e-5, atol=1e-9, max_steps=4096,
                      adjoint=None, lmax=None, channel_mask=None,
                      de_dynamical=False, de_model='fluid', curved=False,
-                     solver_name='rodas5p'):
+                     solver_name='rodas5p', return_status=False):
     """Evolve batch_size k-modes together with one shared adaptive step (Rodas5P, ``gravitax.rodas5p.Rodas5PBatched``).
 
     The step is gradsolve's Rodas5P applied to every mode at the shared (t, dt); the controller accepts a step when
@@ -192,6 +228,9 @@ def _evolve_batch_k(k_batch, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     Returns
     -------
     src_j0, src_j1, src_j2, src_E, weyl : arrays of shape (batch_size, ntau)
+        With return_status=True a sixth array follows: the status of every row, shape (batch_size,). The batch shares one
+        solve, so the rows share one status (0 complete, 1 max_steps reached, 2 step size too small, 3 other failure);
+        where it is not 0 every array is NaN.
     """
     lmax_kwargs = _lmax_kwargs(lmax)
     if has_massive_nu_pert:
@@ -244,14 +283,16 @@ def _evolve_batch_k(k_batch, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     if adjoint is None:
         adjoint = diffrax.DirectAdjoint()
 
-    sol = diffrax.diffeqsolve(
+    sol = _diffeqsolve(
         term, solver, t0=tau_start, t1=tau_out[-1],
         dt0=dt0_val, y0=y0_batch, saveat=saveat,
         stepsize_controller=controller,
         max_steps=max_steps,
         adjoint=adjoint,
         args=(f_scalar, k_batch),
+        throw=False,
     )
+    sol, status = _solve_lane(sol)
 
     # sol.ys has shape (ntau, batch_size, nvar)
     # Source pieces for every mode: vmap over the batch, then over the saved times
@@ -294,7 +335,8 @@ def _evolve_batch_k(k_batch, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
         _sources_one_mode, in_axes=(0, 0)
     )(k_batch, ys_transposed)
 
-    return src_j0, src_j1, src_j2, src_E, weyl
+    return _with_status((src_j0, src_j1, src_j2, src_E, weyl),
+                        jnp.broadcast_to(status, k_batch.shape), return_status)
 
 
 def _compute_source_functions_jax(tau, y, k, bg_vec, sp_a, sp_opacity,
@@ -420,9 +462,8 @@ def _compute_source_functions_jax(tau, y, k, bg_vec, sp_a, sp_opacity,
         etadot = 0.5 * dgq / k
         dpsi2 = (k * v / 5.0 * (2.0 * psi1 - 3.0 * psi3)
                  - (hdot / 15.0 + 2.0 * etadot / 5.0) * dlfdlq)
-        from gravitax.perturbations import _NU_SHEAR_FACTOR, _NU_SHEARDOT_ALT
-        dv = 0.0 if _NU_SHEARDOT_ALT else -v ** 3 * aq ** 2 * adotoa     # dv/dtau, see perturbations
-        nu_shear_rate = jnp.dot(w_nu, dpsi2 * v + psi2 * dv) * _NU_SHEAR_FACTOR   # prefactor documented in perturbations
+        dv = -v ** 3 * aq ** 2 * adotoa                                   # dv/dtau, see perturbations
+        nu_shear_rate = jnp.dot(w_nu, dpsi2 * v + psi2 * dv)
         pi_rate_tot = pi_rate_tot + grho_nu_bg * nu_shear_rate / asq
     hubble_drag = 4.0 * adotoa * shear_src
     pi_src_rate = pi_rate_tot - hubble_drag
@@ -483,25 +524,6 @@ def _compute_source_functions_jax(tau, y, k, bg_vec, sp_a, sp_opacity,
     return isw_term, mono, sigma + vb, vis, pol_src, src_e, weyl_pot
 
 
-# Opt-in lane overrides for the controller norm and error scale. Both default to None
-# (the standard controller and norm). They are read at trace time.
-#   _LANE_NORM_IDX    tuple of state indices for the controller's RMS error norm in
-#                     _evolve_single_k (default (0..5): etak, delta_c, delta_b, v_b, Theta_0, Theta_1).
-#                     The kvaerno5 Newton root-finder norm stays y[0:6].
-_LANE_NORM_IDX = None
-#   _LANE_ATOL_WEIGHT dict {state index: w}: the error scale becomes atol * w_i + rtol * max(|y_n,i|, |y_n+1,i|)
-#                     (None = all ones; w on states 4 and 5 re-weights the Theta_0 and Theta_1 error).
-_LANE_ATOL_WEIGHT = None
-
-
-def _lane_atol(atol, nvar):
-    """atol, or atol * w as a length-nvar vector when _LANE_ATOL_WEIGHT is set."""
-    if _LANE_ATOL_WEIGHT is None:
-        return atol
-    w = jnp.ones(nvar).at[jnp.array(list(_LANE_ATOL_WEIGHT.keys()))].set(
-        jnp.array([float(v) for v in _LANE_ATOL_WEIGHT.values()]))
-    return atol * w
-
 
 def _lane_controller(rtol, atol, norm):
     """The kvaerno5 C_l controller: the standard PID step-size controller."""
@@ -522,7 +544,8 @@ def _evolve_single_k(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
                      solver_name=None, rhs_concat=False,
                      n_ap_steps=None,
                      time_variable='tau',
-                     de_dynamical=False, de_model='fluid', curved=False):
+                     de_dynamical=False, de_model='fluid', curved=False,
+                     return_status=False):
     """Evolve perturbations for a single wavenumber k using an adaptive ODE solver.
 
     Fully JAX-traceable: vmapped over k in compute_cls.
@@ -533,7 +556,7 @@ def _evolve_single_k(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     Parameters
     ----------
     use_rodas5 : bool
-        True selects the Rosenbrock solver (Rodas5P), False (default) Kvaerno5. Ignored when
+        True selects the Rosenbrock solver (Rodas5P), False (the default of this argument) Kvaerno5. Ignored when
         ``solver_name`` is given.
     logrhonu_spline : CubicSpline
         Log neutrino density spline (always built, even when mnu=0).
@@ -556,6 +579,10 @@ def _evolve_single_k(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
         (solve_w=); otherwise (and on the batched GPU lanes) a dense Jacobian from automatic differentiation and LU.
     solver_name : str or None
         'rodas5p', 'kvaerno5' or 'ap_imex' ('rodas5' is accepted as 'rodas5p'). None (default): ``use_rodas5`` decides.
+    return_status : bool
+        False (default): the four sources and the Weyl source, NaN where the solve stopped early. True: the status of
+        the solve follows as a sixth element (int32 scalar: 0 complete, 1 max_steps reached, 2 step size too small,
+        3 other failure); the arrays are NaN where it is not 0.
     """
     # Dynamic NVAR: eliminate massive-nu slots when not needed (NVAR 160→80).
     # Python-level check → JIT caches separate compiled versions.
@@ -601,8 +628,8 @@ def _evolve_single_k(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     # block-dense implicit Jacobian) instead of the scatter RHS.
     # Used only with kvaerno5 and mnu=0; the Rosenbrock solvers and massive neutrinos
     # use the scatter RHS, so rhs_concat=True (e.g. from the 'fast' preset) is always safe to request.
-    _use_concat = (rhs_concat and not has_massive_nu_pert and not use_rodas5
-                   and (solver_name is None or solver_name == 'kvaerno5'))
+    _use_concat = (rhs_concat and not has_massive_nu_pert
+                   and (solver_name in ('kvaerno5', 'rodas5p') if solver_name is not None else not use_rodas5))
     _rhs_fn = _boltzmann_rhs_concat if _use_concat else _mode_equations
 
     _pnu_kw = {} if _use_concat else {'logpnu_spline': logpnu_spline}   # scatter RHS only
@@ -617,10 +644,8 @@ def _evolve_single_k(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     # (the solver forbids that). Clamp those to tau_start. The saved state at
     # clamped indices is not used: the LOS source there is suppressed by
     # visibility e^{-kappa} ~ 0, so it does not propagate to C_l.
-    if y_init_override is None:
-        saveat = diffrax.SaveAt(ts=tau_out)
-    else:
-        saveat = diffrax.SaveAt(ts=jnp.maximum(tau_out, tau_start))
+    save_ts = tau_out if y_init_override is None else jnp.maximum(tau_out, tau_start)
+    saveat = diffrax.SaveAt(ts=save_ts)
 
     # Resolve effective solver: solver_name takes precedence; otherwise the
     # use_rodas5 boolean decides.
@@ -628,15 +653,12 @@ def _evolve_single_k(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
         solver_name = 'rodas5p' if use_rodas5 else 'kvaerno5'
     solver_name = _rodas_name(solver_name)
 
-    # Step-size error norm: RMS over the fluid variables (or the _LANE_NORM_IDX override).
-    _step_norm = _rms_norm(_FLUID_IDX if _LANE_NORM_IDX is None else tuple(_LANE_NORM_IDX))
+    # Step-size error norm: RMS over the fluid variables.
+    _step_norm = _rms_norm(_FLUID_IDX)
 
     if solver_name == 'rodas5p':
-        # gradsolve's Rodas5P step (MIT, vendored) in the adaptive step loop, gravitax/rodas5p.py;
-        # gradsolve's jac= / solve_w= hooks per _rodas5p_solver.
-        solver = _rodas5p_solver(hier, use_sparse)
-        controller = _rosenbrock_controller(rtol, atol, _step_norm)
-        dt0_val = _rosenbrock_dt0(tau_start, tau_out[-1])
+        # gradsolve's adaptive Rodas5P (one mode), with the hooks of _rodas5p_hooks.
+        solver = None
     elif solver_name == 'kvaerno5':
         # Explicit, fully concrete root_finder.
         # An explicit root finder with fixed tolerances is used. It captures no JAX array:
@@ -657,7 +679,7 @@ def _evolve_single_k(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
         # PI controller (pcoeff=0.25, icoeff=0.8): takes larger stable steps than the default controller
         # (pcoeff=0, icoeff=1).
         # _evolve_single_k (the C_ell per-mode path) only; the P(k) transfer path is separate.
-        controller = _lane_controller(rtol, _lane_atol(atol, y0.shape[0]), _step_norm)
+        controller = _lane_controller(rtol, atol, _step_norm)
         dt0_val = 0.1
     elif solver_name == 'ap_imex':
         # AP-IMEX: fixed-step ARS222 IMEX-RK on the BARE
@@ -665,50 +687,42 @@ def _evolve_single_k(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
         # does not apply; we run a fixed-step scan and linearly
         # interpolate to tau_out.
         #
-        # `BOLTZMANN_AP_IMEX_N_STEPS` sets the internal AP substep count (default 50000);
-        # the step count is the only accuracy knob of this fixed-step scheme.
+        # n_ap_steps, the internal AP substep count (default 50000), is the only accuracy knob of this fixed-step scheme.
         from gravitax.ap_imex import _evolve_to_tau_out_ars222
         ap_hier = dict(hier)
         ap_hier['bare_rhs'] = True
-        import os as _os
-        # Knob: explicit n_ap_steps (e.g. from the 'fast' preset) overrides
-        # the env default. None -> env BOLTZMANN_AP_IMEX_N_STEPS (default 50000).
-        n_ap_steps = (n_ap_steps if n_ap_steps is not None
-                      else int(_os.environ.get("BOLTZMANN_AP_IMEX_N_STEPS", "50000")))
-        # Optional internal-grid placement.
-        # 'uniform' (default) -> tau_grid_internal=None, the linspace grid.
-        # 'loga' places the fixed scan points uniformly in
-        # log a (dense early/near-recomb), which needs fewer
-        # steps for the same accuracy. Fixed-step use.
-        grid_mode = _os.environ.get("BOLTZMANN_AP_IMEX_GRID", "uniform")
-        tau_grid_internal = None
-        if grid_mode == "loga":
-            from gravitax.ap_imex import _loga_spaced_tau_grid
-            tau_grid_internal = _loga_spaced_tau_grid(
-                tau_start, tau_out[-1], n_ap_steps, sp_a)
-        return _evolve_to_tau_out_ars222(
+        n_ap_steps = 50000 if n_ap_steps is None else n_ap_steps      # e.g. the 'fast' preset passes its own
+        tau_grid_internal = None                                      # the uniform (linspace) internal grid
+        return _with_status(_evolve_to_tau_out_ars222(
             k, tau_start, tau_out, y0,
             bg_vec, sp_a, sp_opacity, sp_cs2,
             sp_vis, sp_exptau,
             tau0, logrhonu_spline, logpnu_spline,
             ap_hier, channel_mask=channel_mask,
             n_ap_steps=n_ap_steps, tau_grid_internal=tau_grid_internal,
-        )
+        ), jnp.int32(0), return_status)       # fixed step: no early stop
     else:
         raise ValueError(
             f"Unknown solver_name={solver_name!r}; "
             f"expected one of: 'rodas5p', 'kvaerno5', 'ap_imex' ('rodas5' is accepted as 'rodas5p')")
 
-    if adjoint is None:
-        adjoint = diffrax.DirectAdjoint()
-    sol = diffrax.diffeqsolve(
-        term, solver, t0=tau_start, t1=tau_out[-1],
-        dt0=dt0_val, y0=y0, saveat=saveat,
-        stepsize_controller=controller,
-        max_steps=max_steps,
-        adjoint=adjoint,
-    )
-    ys = sol.ys
+    if solver_name == 'rodas5p':
+        ys, status = _rodas5p_ys(rhs, tau_start, save_ts, y0, rtol, atol, max_steps, hier=hier,
+                                 use_sparse=use_sparse,
+                                 norm_idx=_rodas5p_norm_idx(hier),
+                                 dt0=_rosenbrock_dt0(tau_start, tau_out[-1]))
+    else:
+        if adjoint is None:
+            adjoint = diffrax.DirectAdjoint()
+        sol, status = _solve_lane(_diffeqsolve(
+            term, solver, t0=tau_start, t1=tau_out[-1],
+            dt0=dt0_val, y0=y0, saveat=saveat,
+            stepsize_controller=controller,
+            max_steps=max_steps,
+            adjoint=adjoint,
+            throw=False,
+        ))
+        ys = sol.ys
 
     # Evaluate the source pieces at every saved time; ys has shape (ntau, NVAR)
     def _source_at_tau(tau_y):
@@ -739,7 +753,7 @@ def _evolve_single_k(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     src_j0 = isw_on + sw_on + 0.625 * pol_on
     src_j1 = dop_on
     src_j2 = 1.875 * pol_on
-    return src_j0, src_j1, src_j2, src_E, weyl_vals
+    return _with_status((src_j0, src_j1, src_j2, src_E, weyl_vals), status, return_status)
 
 
 def _delta_nu_from_ys(ys, a_arr, bg_vec, logrhonu_spline, hier):
@@ -825,7 +839,8 @@ def _evolve_single_k_transfer(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
                                 rsa_threshold=160.0, ufa_threshold=240.0,
                                 tca_apply_slip=True, tca_sigmoid_coef=2000.0,
                                 solver_name=None, drop_polarization=False,
-                                n_ap_steps=None, de_dynamical=False, de_model='fluid'):
+                                n_ap_steps=None, de_dynamical=False, de_model='fluid',
+                                return_status=False):
     """Evolve perturbations for a single k and return raw matter perturbations.
 
     Like _evolve_single_k but returns (delta_c, delta_b) at the output times
@@ -848,6 +863,9 @@ def _evolve_single_k_transfer(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     -------
     delta_c : array (ntau,) -- CDM overdensity at output times
     delta_b : array (ntau,) -- baryon overdensity at output times
+    delta_nu : array (ntau,) -- massive-neutrino density contrast
+    With return_status=True the status of the solve follows (int32 scalar: 0 complete, 1 max_steps reached, 2 step size
+    too small, 3 other failure); the arrays are NaN where it is not 0.
     """
     # Build hierarchy config: reduced LMAX for P(k) or full for C_ℓ.
     # Defaults (rsa=160, ufa=240, tca_apply_slip=True, tca_sigmoid_coef=2000)
@@ -917,11 +935,9 @@ def _evolve_single_k_transfer(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     solver_name = _rodas_name(solver_name)
 
     if solver_name == 'rodas5p':
-        # gradsolve's Rodas5P, same controller and first step as the C_l lane; with
+        # gradsolve's adaptive Rodas5P, same controller and first step as the C_l lane; with
         # _RODAS5P_SPARSE_HOOKS the coloured Jacobian and block solver.
-        solver = _rodas5p_solver(hier, use_sparse=True)
-        controller = _rosenbrock_controller(rtol, atol, _filtered_norm)
-        dt0_val = _rosenbrock_dt0(tau_start, tau_out[-1])
+        solver = None
     elif solver_name == 'kvaerno5':
         solver = diffrax.Kvaerno5()
         controller = diffrax.PIDController(
@@ -936,42 +952,44 @@ def _evolve_single_k_transfer(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
         # transfer helper. BARE_RHS disables TCA/RSA/UFA blends (consistent
         # with the compute_cls AP-IMEX wiring).
         from gravitax.ap_imex import _evolve_to_tau_out_ars222_transfer
-        import os as _os
         ap_hier = dict(hier)
         ap_hier['bare_rhs'] = True
-        # n_ap_steps: kwarg overrides env (mirrors the compute_cls ap_imex knob).
-        if n_ap_steps is None:
-            n_ap_steps = int(_os.environ.get("BOLTZMANN_AP_IMEX_N_STEPS", "50000"))
-        n_ap_steps = int(n_ap_steps)
-        return _evolve_to_tau_out_ars222_transfer(
+        n_ap_steps = int(50000 if n_ap_steps is None else n_ap_steps)   # as the compute_cls ap_imex lane
+        return _with_status(_evolve_to_tau_out_ars222_transfer(
             k, tau_start, tau_out, y0,
             bg_vec, sp_a, sp_opacity, sp_cs2,
             logrhonu_spline, ap_hier, n_ap_steps=n_ap_steps,
-        )
+        ), jnp.int32(0), return_status)       # fixed step: no early stop
     else:
         raise ValueError(
             f"Unknown solver_name={solver_name!r}; "
             f"expected one of: 'rodas5p', 'kvaerno5', 'ap_imex' ('rodas5' is accepted as 'rodas5p')")
 
-    if adjoint is None:
-        adjoint = diffrax.DirectAdjoint()
-    sol = diffrax.diffeqsolve(
-        term, solver, t0=tau_start, t1=tau_out[-1],
-        dt0=dt0_val, y0=y0, saveat=saveat,
-        stepsize_controller=controller,
-        max_steps=max_steps,
-        adjoint=adjoint,
-    )
+    if solver_name == 'rodas5p':
+        ys, status = _rodas5p_ys(rhs, tau_start, tau_out, y0, rtol, atol, max_steps, hier=hier, use_sparse=True,
+                                 dt0=_rosenbrock_dt0(tau_start, tau_out[-1]))
+    else:
+        if adjoint is None:
+            adjoint = diffrax.DirectAdjoint()
+        sol, status = _solve_lane(_diffeqsolve(
+            term, solver, t0=tau_start, t1=tau_out[-1],
+            dt0=dt0_val, y0=y0, saveat=saveat,
+            stepsize_controller=controller,
+            max_steps=max_steps,
+            adjoint=adjoint,
+            throw=False,
+        ))
+        ys = sol.ys
 
-    delta_c = sol.ys[:, IX_CLXC]
-    delta_b = sol.ys[:, IX_CLXB]
+    delta_c = ys[:, IX_CLXC]
+    delta_b = ys[:, IX_CLXB]
     # Also return the massive-neutrino density contrast at each
     # saved time so compute_pk can build the true (nu-inclusive) P_m. Zeros
     # when there is no massive-nu block (then P_cb == P_m). a at each tau_out
     # via the same sp_a spline the RHS uses.
     a_out = jax.vmap(sp_a.evaluate)(tau_out)
-    delta_nu = _delta_nu_from_ys(sol.ys, a_out, bg_vec, logrhonu_spline, hier)
-    return delta_c, delta_b, delta_nu
+    delta_nu = _delta_nu_from_ys(ys, a_out, bg_vec, logrhonu_spline, hier)
+    return _with_status((delta_c, delta_b, delta_nu), status, return_status)
 
 
 def _evolve_batch_k_transfer(k_batch, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
@@ -983,7 +1001,7 @@ def _evolve_batch_k_transfer(k_batch, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
                               tca_apply_slip=True, tca_sigmoid_coef=2000.0,
                               drop_polarization=False,
                               de_dynamical=False, de_model='fluid',
-                              err_norm='matter', _return_stats=False):
+                              err_norm='matter', _return_stats=False, return_status=False):
     """Evolve a batch of k-modes for the matter transfer with one shared
     adaptive dt instead of vmap-of-independent adaptive solves.
 
@@ -1007,6 +1025,9 @@ def _evolve_batch_k_transfer(k_batch, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
 
     Returns (delta_c, delta_b, delta_nu), each shape (batch_size, ntau) — matching the
     per-k vmap output so ``_compute_pk_batched`` can drop it in behind ``parallel_mode``.
+    With return_status=True the status of every row follows, shape (batch_size,): the batch shares one solve, so the
+    rows share one status (0 complete, 1 max_steps reached, 2 step size too small, 3 other failure); where it is not 0
+    the arrays are NaN.
     """
     # Build the hierarchy config identically to _evolve_single_k_transfer so the
     # RHS (and thus the physics) is the same as the vmap path.
@@ -1063,12 +1084,13 @@ def _evolve_batch_k_transfer(k_batch, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     if adjoint is None:
         adjoint = diffrax.DirectAdjoint()
 
-    sol = diffrax.diffeqsolve(
+    sol = _diffeqsolve(
         term, solver, t0=tau_start, t1=tau_out[-1],
         dt0=dt0_val, y0=y0_batch, saveat=saveat,
         stepsize_controller=controller, max_steps=max_steps,
-        adjoint=adjoint, args=(f_scalar, k_batch),
+        adjoint=adjoint, args=(f_scalar, k_batch), throw=False,
     )
+    sol, status = _solve_lane(sol)
 
     if _return_stats:
         return (sol.stats['num_steps'], sol.stats['num_accepted_steps'],
@@ -1082,7 +1104,7 @@ def _evolve_batch_k_transfer(k_batch, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     delta_nu = jax.vmap(
         lambda ys_mode: _delta_nu_from_ys(ys_mode, a_out, bg_vec, logrhonu_spline, hier)
     )(ys)  # (batch_size, ntau)
-    return delta_c, delta_b, delta_nu
+    return _with_status((delta_c, delta_b, delta_nu), jnp.broadcast_to(status, k_batch.shape), return_status)
 
 
 def _evolve_single_k_joint(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
@@ -1095,7 +1117,7 @@ def _evolve_single_k_joint(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
                             adjoint=None, lmax=None, use_sparse=True,
                             rsa_threshold=160.0, ufa_threshold=240.0,
                             channel_mask=None,
-                            solver_name=None):
+                            solver_name=None, return_status=False):
     """Joint solver: one solve returns both C_ℓ source functions
     and P(k) matter perturbations from the same trajectory.
 
@@ -1107,7 +1129,9 @@ def _evolve_single_k_joint(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
 
     Returns
     -------
-    (src_j0, src_j1, src_j2, src_E, weyl, delta_c, delta_b) — each of shape (ntau,).
+    (src_j0, src_j1, src_j2, src_E, weyl, delta_c, delta_b, delta_nu) — each of shape (ntau,). With
+    return_status=True the status of the solve follows (int32 scalar: 0 complete, 1 max_steps reached, 2 step size too
+    small, 3 other failure); the arrays are NaN where it is not 0.
     """
     # Hierarchy config — mirror _evolve_single_k (CMB side is the constraint;
     # P(k) side reads delta_c, delta_b from the same state).
@@ -1120,9 +1144,11 @@ def _evolve_single_k_joint(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     nvar = hier['nvar']
     nqmax = hier['nqmax']
 
-    # CMB-style tau_start (safe at k_max=10).
-    tau_start = jnp.minimum(0.001 / k, 0.1)
-    tau_start = jnp.maximum(tau_start, 1e-5)
+    # CMB-style tau_start (safe at k_max=10), the rule of _evolve_single_k, so that the C_l sources of the two lanes
+    # agree; compute_pk's lane starts at k tau = 0.01 instead. Floored at the tables' first knot (tau ~ 4.6e-4 Mpc):
+    # above k ~ 2 Mpc^-1, 0.001 / k falls before it, where the background and thermodynamics would be extrapolated.
+    # jnp.maximum is the identity wherever the rule already starts inside the tables.
+    tau_start = _floor_at_table(jnp.maximum(jnp.minimum(0.001 / k, 0.1), 1e-5), sp_a)
     amnu = bg_vec[6]
     grho_mnu = bg_vec[5]
     y0 = initial_state_adiabatic(k, tau_start, bg_grhornomass, bg_grhob, bg_grhoc, grho_rad,
@@ -1147,10 +1173,8 @@ def _evolve_single_k_joint(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     solver_name = _rodas_name(solver_name)
 
     if solver_name == 'rodas5p':
-        # gradsolve's Rodas5P; hooks per _rodas5p_solver.
-        solver = _rodas5p_solver(hier, use_sparse)
-        controller = _rosenbrock_controller(rtol, atol, _filtered_norm)
-        dt0_val = _rosenbrock_dt0(tau_start, tau_out[-1])
+        # gradsolve's adaptive Rodas5P; hooks per _rodas5p_hooks.
+        solver = None
     elif solver_name == 'kvaerno5':
         solver = diffrax.Kvaerno5()
         controller = diffrax.PIDController(rtol=rtol, atol=atol, norm=_filtered_norm)
@@ -1161,15 +1185,21 @@ def _evolve_single_k_joint(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
             f"'rodas5p' and 'kvaerno5' ('rodas5' is accepted as 'rodas5p'; ap_imex is not available "
             f"in the joint solver in this release).")
 
-    if adjoint is None:
-        adjoint = diffrax.DirectAdjoint()
-    sol = diffrax.diffeqsolve(
-        term, solver, t0=tau_start, t1=tau_out[-1],
-        dt0=dt0_val, y0=y0, saveat=saveat,
-        stepsize_controller=controller,
-        max_steps=max_steps,
-        adjoint=adjoint,
-    )
+    if solver_name == 'rodas5p':
+        ys, status = _rodas5p_ys(rhs, tau_start, tau_out, y0, rtol, atol, max_steps, hier=hier, use_sparse=use_sparse,
+                                 norm_idx=_rodas5p_norm_idx(hier), dt0=_rosenbrock_dt0(tau_start, tau_out[-1]))
+    else:
+        if adjoint is None:
+            adjoint = diffrax.DirectAdjoint()
+        sol, status = _solve_lane(_diffeqsolve(
+            term, solver, t0=tau_start, t1=tau_out[-1],
+            dt0=dt0_val, y0=y0, saveat=saveat,
+            stepsize_controller=controller,
+            max_steps=max_steps,
+            adjoint=adjoint,
+            throw=False,
+        ))
+        ys = sol.ys
 
     # --- C_ℓ extraction (same as in _evolve_single_k) ---
     def _source_at_tau(tau_y):
@@ -1181,7 +1211,7 @@ def _evolve_single_k_joint(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
             logpnu_spline=logpnu_spline,
             nqmax=nqmax, ix_nu=hier['ix_nu'],
             ix_pol=hier['ix_pol'], ix_r=hier['ix_r'])
-    tau_y_stacked = jnp.column_stack([tau_out[:, None], sol.ys])
+    tau_y_stacked = jnp.column_stack([tau_out[:, None], ys])
     isw_vals, mono_vals, doppler_vals, vis_vals, polter_vals, src_E, weyl_vals = \
         jax.vmap(_source_at_tau)(tau_y_stacked)
 
@@ -1196,13 +1226,13 @@ def _evolve_single_k_joint(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2,
     src_j2 = 1.875 * pol_on
 
     # --- P(k) extraction (same as in _evolve_single_k_transfer) ---
-    delta_c = sol.ys[:, IX_CLXC]
-    delta_b = sol.ys[:, IX_CLXB]
+    delta_c = ys[:, IX_CLXC]
+    delta_b = ys[:, IX_CLXB]
     # Massive-neutrino density contrast for the nu-inclusive P_m.
     a_out = jax.vmap(sp_a.evaluate)(tau_out)
-    delta_nu = _delta_nu_from_ys(sol.ys, a_out, bg_vec, logrhonu_spline, hier)
+    delta_nu = _delta_nu_from_ys(ys, a_out, bg_vec, logrhonu_spline, hier)
 
-    return src_j0, src_j1, src_j2, src_E, weyl_vals, delta_c, delta_b, delta_nu
+    return _with_status((src_j0, src_j1, src_j2, src_E, weyl_vals, delta_c, delta_b, delta_nu), status, return_status)
 
 
 # --- Massive neutrinos on the bare core, with the fluid switch ---
@@ -1334,19 +1364,23 @@ def mnu_switch_times(k_nodes, t_end, opts):
     return out
 
 
-def _kvaerno5_lane_solve(rhs, t0, t1, y0, ts, rtol, atol, max_steps, dt0=0.1):
+def _kvaerno5_lane_solve(rhs, t0, t1, y0, ts, rtol, atol, max_steps, dt0=0.1, return_status=False):
     """One Kvaerno5 solve configured as _evolve_single_k's kvaerno5 branch (closure-free chord root finder on y[0:6], LU,
-    the lane PI controller over the fluid variables)."""
-    _step_norm = _rms_norm(_FLUID_IDX if _LANE_NORM_IDX is None else tuple(_LANE_NORM_IDX))
+    the lane PI controller over the fluid variables). Returns the diffrax solution, its ys NaN where the solve stopped
+    early; with return_status=True (solution, status), status an int32 scalar (0 complete, 1 max_steps reached,
+    2 step size too small, 3 other failure)."""
+    _step_norm = _rms_norm(_FLUID_IDX)
 
     def _rf_norm(x):
         return jnp.sqrt(jnp.mean(x[:6] ** 2))
     solver = diffrax.Kvaerno5(root_finder=diffrax.VeryChord(rtol=rtol, atol=atol, norm=_rf_norm,
                                                             linear_solver=lineax.LU()))
-    controller = _lane_controller(rtol, _lane_atol(atol, y0.shape[0]), _step_norm)
-    return diffrax.diffeqsolve(diffrax.ODETerm(rhs), solver, t0=t0, t1=t1, dt0=dt0, y0=y0,
-                               saveat=diffrax.SaveAt(ts=ts), stepsize_controller=controller, max_steps=max_steps,
-                               adjoint=diffrax.DirectAdjoint())
+    controller = _lane_controller(rtol, atol, _step_norm)
+    sol, status = _solve_lane(_diffeqsolve(
+        diffrax.ODETerm(rhs), solver, t0=t0, t1=t1, dt0=dt0, y0=y0,
+        saveat=diffrax.SaveAt(ts=ts), stepsize_controller=controller, max_steps=max_steps,
+        adjoint=diffrax.DirectAdjoint(), throw=False))
+    return (sol, status) if return_status else sol
 
 
 def _mnu_observables(ts, ys, k, hier, bg_vec, sp_a, sp_opacity, sp_vis, sp_exptau, logrhonu_spline,
@@ -1367,7 +1401,8 @@ def _mnu_observables(ts, ys, k, hier, bg_vec, sp_a, sp_opacity, sp_vis, sp_expta
 
 def _evolve_single_k_mnu(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2, sp_vis, sp_exptau,
                          bg_grhornomass, bg_grhob, bg_grhoc, grho_rad, logrhonu_spline, logpnu_spline,
-                         hier_full, hier_2=None, tau_switch=None, rtol=1e-4, atol=1e-6, max_steps=32768):
+                         hier_full, hier_2=None, tau_switch=None, rtol=1e-4, atol=1e-6, max_steps=32768,
+                         return_status=False):
     """One mode on the bare core with a massive hierarchy (``hier_full``, from mnu_hiers), Kvaerno5.
 
     tau_switch None: one solve to tau_out[-1]. Otherwise two: the hierarchy to t_sw = min(tau_switch, tau_out[-1])
@@ -1375,7 +1410,9 @@ def _evolve_single_k_mnu(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2, sp_vis, s
     a save at exactly t_sw belongs to the first solve. hier_2 = the fluid layout: the state is projected at t_sw
     (nu_fluid_project). hier_2 None: the hierarchy simply continues.
     Returns (obs (8, N_TAU) = j0, j1, j2, E, weyl, delta_c, delta_b, delta_nu; accepted steps (2,), 0 for an absent
-    second solve). The start time is _evolve_single_k's, floored at the first knot of sp_a."""
+    second solve). With return_status=True the worst status of the solves follows (int32 scalar: 0 complete, 1 max_steps
+    reached, 2 step size too small, 3 other failure); obs is NaN where it is not 0. The start time is _evolve_single_k's,
+    floored at the first knot of sp_a."""
     from gravitax.perturbations import nu_fluid_project
     if hier_full['de_dynamical'] or hier_full['curved'] or hier_full['nu_fluid'] or hier_full['nqmax'] == 0:
         raise NotImplementedError("This configuration is not available in this release.")
@@ -1391,12 +1428,15 @@ def _evolve_single_k_mnu(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2, sp_vis, s
     obs_args = (bg_vec, sp_a, sp_opacity, sp_vis, sp_exptau, logrhonu_spline, logpnu_spline)
     t_end = tau_out[-1]
     if tau_switch is None:
-        sol = _kvaerno5_lane_solve(rhs_of(hier_full), tau_start, t_end, y0, tau_out, rtol, atol, max_steps)
+        sol, status = _kvaerno5_lane_solve(rhs_of(hier_full), tau_start, t_end, y0, tau_out, rtol, atol, max_steps,
+                                           return_status=True)
         obs = _mnu_observables(tau_out, sol.ys, k, hier_full, *obs_args)
-        return obs, jnp.stack([sol.stats['num_accepted_steps'], jnp.zeros_like(sol.stats['num_accepted_steps'])])
+        return _with_status((obs, jnp.stack([sol.stats['num_accepted_steps'],
+                                             jnp.zeros_like(sol.stats['num_accepted_steps'])])), status, return_status)
     t_sw = jnp.minimum(tau_switch, t_end)
     ts1 = jnp.minimum(tau_out, t_sw)
-    sol1 = _kvaerno5_lane_solve(rhs_of(hier_full), tau_start, t_sw, y0, ts1, rtol, atol, max_steps)
+    sol1, status1 = _kvaerno5_lane_solve(rhs_of(hier_full), tau_start, t_sw, y0, ts1, rtol, atol, max_steps,
+                                         return_status=True)
     y_sw = sol1.ys[-1]                                                  # ts1[-1] = t_sw
     if hier_2 is None:
         hier_2, y2 = hier_full, y_sw
@@ -1412,10 +1452,11 @@ def _evolve_single_k_mnu(k, tau_out, bg_vec, sp_a, sp_opacity, sp_cs2, sp_vis, s
             y2 = nu_fluid_project(sp_a.evaluate(t_sw), bg_vec[6], y_sw, hier_full, hier_2, logrhonu_spline,
                                   logpnu_spline)
     ts2 = jnp.maximum(tau_out, t_sw)
-    sol2 = _kvaerno5_lane_solve(rhs_of(hier_2), t_sw, t_end, y2, ts2, rtol, atol, max_steps)
+    sol2, status2 = _kvaerno5_lane_solve(rhs_of(hier_2), t_sw, t_end, y2, ts2, rtol, atol, max_steps, return_status=True)
     obs = jnp.where(tau_out <= t_sw, _mnu_observables(ts1, sol1.ys, k, hier_full, *obs_args),
                     _mnu_observables(ts2, sol2.ys, k, hier_2, *obs_args))
-    return obs, jnp.stack([sol1.stats['num_accepted_steps'], sol2.stats['num_accepted_steps']])
+    return _with_status((obs, jnp.stack([sol1.stats['num_accepted_steps'], sol2.stats['num_accepted_steps']])),
+                        jnp.maximum(status1, status2), return_status)
 
 
 def mnu_sources_grid(k_nodes, tau_out, pgrid, bg, opts=None, *, lane='cl', rtol=1e-4, atol=1e-6,
@@ -1425,7 +1466,7 @@ def mnu_sources_grid(k_nodes, tau_out, pgrid, bg, opts=None, *, lane='cl', rtol=
     over nodes. rtol / atol: scalars or per-node arrays. split_without_fluid: the switching nodes
     split at tau_sw but keep the hierarchy (the check of the save split; needs a fluid option to name the nodes).
     Returns dict(obs (N_K, 8, N_TAU) as _evolve_single_k_mnu, tau_switch (N_K,) with inf for no switch,
-    steps (N_K, 2), options)."""
+    steps (N_K, 2), status (N_K,) as _evolve_single_k_mnu, options)."""
     opts = resolve_mnu_options(opts)
     if lane != 'cl' and opts.get('late_switch_tau') is not None:
         raise ValueError("This configuration is not available in this release.")
@@ -1441,18 +1482,20 @@ def mnu_sources_grid(k_nodes, tau_out, pgrid, bg, opts=None, *, lane='cl', rtol=
 
     @jax.jit
     def run_plain(kk, r, a):
-        return _evolve_single_k_mnu(kk, tau_out, *common, hier_full=hier_full, rtol=r, atol=a, max_steps=max_steps)
+        return _evolve_single_k_mnu(kk, tau_out, *common, hier_full=hier_full, rtol=r, atol=a, max_steps=max_steps,
+                                    return_status=True)
 
     @jax.jit
     def run_switch(kk, ts, r, a):
         return _evolve_single_k_mnu(kk, tau_out, *common, hier_full=hier_full,
                                     hier_2=None if split_without_fluid else hier_fluid, tau_switch=ts, rtol=r,
-                                    atol=a, max_steps=max_steps)
-    obs, steps = [], []
+                                    atol=a, max_steps=max_steps, return_status=True)
+    obs, steps, status = [], [], []
     for i in range(k.size):
         if np.isfinite(tsw[i]):
-            o, s = run_switch(k[i], tsw[i], rt[i], at[i])
+            o, s, st = run_switch(k[i], tsw[i], rt[i], at[i])
         else:
-            o, s = run_plain(k[i], rt[i], at[i])
-        obs.append(np.asarray(o)); steps.append(np.asarray(s))
-    return dict(obs=np.stack(obs), tau_switch=tsw, steps=np.stack(steps), options=opts)
+            o, s, st = run_plain(k[i], rt[i], at[i])
+        obs.append(np.asarray(o)); steps.append(np.asarray(s)); status.append(int(st))
+    return dict(obs=np.stack(obs), tau_switch=tsw, steps=np.stack(steps), status=np.array(status, dtype=np.int32),
+                options=opts)

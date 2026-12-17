@@ -119,14 +119,16 @@ class _Route:
         quiet_kernel_builds()
 
         dirs3 = PK.DIRS[:3]
-        assert dirs3 == ("omega_b_h2", "omega_c_h2", "h"), PK.DIRS
+        if not (dirs3 == ("omega_b_h2", "omega_c_h2", "h")):
+            raise AssertionError(PK.DIRS)
         nt = 3
         self.nt = nt
         K = np.geomspace(*K_OUT)
         kn_all = np.asarray(PK.K_NODES_NP)
         spec = (tuple(KS.PK_PANELS[0][:-1]), tuple(KS.PK_PANELS[1][:-1]))       # the panels up to 5 /Mpc
         nku = int(_cheb_panel_nodes(spec).size)
-        assert float(spec[0][-1]) == 5.0 and np.array_equal(_cheb_panel_nodes(spec), kn_all[:nku])
+        if not (float(spec[0][-1]) == 5.0 and np.array_equal(_cheb_panel_nodes(spec), kn_all[:nku])):
+            raise AssertionError
         KN = kn_all[:nku]
         row0 = 0                                                                # the one save kept (z = 0)
         self.k = K
@@ -290,6 +292,7 @@ class GPUPkDerivatives:
         cols = API._theta(params)
         if np.any(cols["A_s"] <= 0):
             raise ValueError("params: A_s must be positive")
+        API._memory_check(self.setting, int(cols["A_s"].shape[0]), repr(self.setting), "gravitax.gpu_pk_derivatives")
         Pv, dP, status = self.route(cols)
         return assemble_output(self.route.k, Pv, dP, status, self.setting)
 

@@ -20,6 +20,11 @@ compute_pk         : Linear matter power spectrum P(k, z).
 compute_pk_batched : P(k, z) for a BATCH of cosmologies in one launch (jit(vmap)).
 sigma8             : RMS matter fluctuation amplitude.
 
+Gradients
+---------
+grad_via_jacfwd    : makes a function of the parameters usable with jax.grad (the gradient from its jax.jacfwd Jacobian).
+gpu_function       : the same for the GPU functions, from the Jacobian they return.
+
 Submodules
 ----------
 gravitax.background      : Friedmann equation, H(a), eta(a), neutrino background.
@@ -27,12 +32,9 @@ gravitax.thermodynamics  : RECFAST recombination, reionization, visibility.
 gravitax.parallel        : pmap CPU parallelism utilities.
 """
 
-__version__ = "1.0.2"
+__version__ = "1.1.0"
 
 import os as _os
-
-# Set before the ODE-solver import so that compiled solvers are written to the persistent cache.
-_os.environ.setdefault("EQX_ON_ERROR", "nan")
 
 import jax
 
@@ -73,6 +75,7 @@ from gravitax.gpu_api import GPUSpectra, gpu_spectra
 from gravitax.gpu_api_grad import GPUDerivatives, gpu_derivatives
 from gravitax.gpu_api_pk import GPUPkDerivatives, gpu_pk_derivatives
 from gravitax._verbose import set_verbose
+from gravitax.reverse import grad_via_jacfwd, gpu_function
 
 __all__ = [
     # GPU route at the named settings (gravitax.gpu_api; needs a CUDA card and gradsolve)
@@ -84,6 +87,9 @@ __all__ = [
     "GPUPkDerivatives",
     # Messages (quiet by default)
     "set_verbose",
+    # jax.grad through the forward-mode Jacobian (gravitax.reverse)
+    "grad_via_jacfwd",
+    "gpu_function",
     # High-level API
     "set_params",
     "get_results",
